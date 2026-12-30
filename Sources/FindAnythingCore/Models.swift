@@ -68,7 +68,12 @@ public struct SourceRecord: Identifiable, Codable, Sendable, Equatable {
         + IgnoreRules.defaultEmailAndCalendarExclusions
         + IgnoreRules.defaultMacOSSystemExclusions
         + IgnoreRules.defaultUserLibraryAndTeXExclusions
+        + IgnoreRules.defaultNASMetadataExclusions
         + [".DS_Store"]
+
+    public static func defaultPDFOCREnabled(kind: SourceKind, role: SourceRole) -> Bool {
+        kind != .network && role != .backup
+    }
 
     public var id: String
     public var name: String
@@ -80,18 +85,67 @@ public struct SourceRecord: Identifiable, Codable, Sendable, Equatable {
     public var lastError: String?
     public var exclusions: [String]
     public var allowsOfflineContent: Bool
+    /// Controls OCR for scanned/image-only PDF pages (default `true` on local primary sources, `false` on `.network`/`.backup`).
     public var ocrEnabled: Bool
+    /// Controls OCR for standalone image files (default `false` across all sources).
+    public var imageOCREnabled: Bool
     public var fileCount: Int
     public var indexedCount: Int
     public var pendingCount: Int
     public var failedCount: Int
     public var unsupportedCount: Int
-    public init(id: String = UUID().uuidString, name: String, path: String, kind: SourceKind = .local, role: SourceRole = .primary, availability: SourceAvailability = .online, lastScan: Date? = nil, lastError: String? = nil, exclusions: [String] = SourceRecord.defaultExclusions, allowsOfflineContent: Bool = true, ocrEnabled: Bool = true, fileCount: Int = 0, indexedCount: Int = 0, pendingCount: Int = 0, failedCount: Int = 0, unsupportedCount: Int = 0) {
+
+    public var pdfOCREnabled: Bool {
+        get { ocrEnabled }
+        set { ocrEnabled = newValue }
+    }
+
+    public var anyOCREnabled: Bool { ocrEnabled || imageOCREnabled }
+
+    public func allowsOCR(forExtension ext: String) -> Bool {
+        if DocumentExtractor.isImageExtension(ext) {
+            return imageOCREnabled
+        }
+        return ocrEnabled
+    }
+
+    public init(id: String = UUID().uuidString, name: String, path: String, kind: SourceKind = .local, role: SourceRole = .primary, availability: SourceAvailability = .online, lastScan: Date? = nil, lastError: String? = nil, exclusions: [String] = SourceRecord.defaultExclusions, allowsOfflineContent: Bool = true, ocrEnabled: Bool? = nil, imageOCREnabled: Bool = false, fileCount: Int = 0, indexedCount: Int = 0, pendingCount: Int = 0, failedCount: Int = 0, unsupportedCount: Int = 0) {
         self.id = id; self.name = name; self.path = path; self.kind = kind; self.role = role; self.availability = availability
         self.lastScan = lastScan; self.lastError = lastError; self.exclusions = exclusions
-        self.allowsOfflineContent = allowsOfflineContent; self.ocrEnabled = ocrEnabled
+        self.allowsOfflineContent = allowsOfflineContent
+        self.ocrEnabled = ocrEnabled ?? SourceRecord.defaultPDFOCREnabled(kind: kind, role: role)
+        self.imageOCREnabled = imageOCREnabled
         self.fileCount = fileCount; self.indexedCount = indexedCount; self.pendingCount = pendingCount
         self.failedCount = failedCount; self.unsupportedCount = unsupportedCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, path, kind, role, availability, lastScan, lastError, exclusions
+        case allowsOfflineContent, ocrEnabled, imageOCREnabled
+        case fileCount, indexedCount, pendingCount, failedCount, unsupportedCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try container.decodeIfPresent(SourceKind.self, forKey: .kind) ?? .local
+        let role = try container.decodeIfPresent(SourceRole.self, forKey: .role) ?? .primary
+        self.id = try container.decode(String.self, forKey: .id)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.path = try container.decode(String.self, forKey: .path)
+        self.kind = kind
+        self.role = role
+        self.availability = try container.decodeIfPresent(SourceAvailability.self, forKey: .availability) ?? .offline
+        self.lastScan = try container.decodeIfPresent(Date.self, forKey: .lastScan)
+        self.lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
+        self.exclusions = try container.decodeIfPresent([String].self, forKey: .exclusions) ?? SourceRecord.defaultExclusions
+        self.allowsOfflineContent = try container.decodeIfPresent(Bool.self, forKey: .allowsOfflineContent) ?? true
+        self.ocrEnabled = try container.decodeIfPresent(Bool.self, forKey: .ocrEnabled) ?? SourceRecord.defaultPDFOCREnabled(kind: kind, role: role)
+        self.imageOCREnabled = try container.decodeIfPresent(Bool.self, forKey: .imageOCREnabled) ?? false
+        self.fileCount = try container.decodeIfPresent(Int.self, forKey: .fileCount) ?? 0
+        self.indexedCount = try container.decodeIfPresent(Int.self, forKey: .indexedCount) ?? 0
+        self.pendingCount = try container.decodeIfPresent(Int.self, forKey: .pendingCount) ?? 0
+        self.failedCount = try container.decodeIfPresent(Int.self, forKey: .failedCount) ?? 0
+        self.unsupportedCount = try container.decodeIfPresent(Int.self, forKey: .unsupportedCount) ?? 0
     }
 }
 
@@ -167,8 +221,12 @@ public struct IndexProgress: Sendable {
     public var discovered: Int
     public var processed: Int
     public var currentPath: String
-    public init(sourceID: String, phase: String, discovered: Int = 0, processed: Int = 0, currentPath: String = "") {
-        self.sourceID = sourceID; self.phase = phase; self.discovered = discovered; self.processed = processed; self.currentPath = currentPath
+    public var phaseTotal: Int?
+
+    public var effectiveTotal: Int { phaseTotal ?? discovered }
+
+    public init(sourceID: String, phase: String, discovered: Int = 0, processed: Int = 0, currentPath: String = "", phaseTotal: Int? = nil) {
+        self.sourceID = sourceID; self.phase = phase; self.discovered = discovered; self.processed = processed; self.currentPath = currentPath; self.phaseTotal = phaseTotal
     }
 }
 

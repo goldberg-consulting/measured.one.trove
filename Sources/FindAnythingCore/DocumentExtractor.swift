@@ -12,6 +12,19 @@ public struct DocumentExtractor: Sendable {
     /// Changes whenever extraction or passage coordinates require a fresh index.
     public static let version = "1.0"
 
+    /// Standalone image extensions that require Image OCR to extract text.
+    public static let imageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "tiff", "tif", "heic", "webp", "bmp"
+    ]
+
+    public static func isImageExtension(_ ext: String) -> Bool {
+        imageExtensions.contains(ext.lowercased())
+    }
+
+    /// Tiny images below either threshold are skipped during Image OCR to avoid burning Vision OCR on icons/thumbnails.
+    public static let minimumOCRImageBytes = 15 * 1_024
+    public static let minimumOCRImageDimension = 128
+
     /// Extensions whose content can be read by the built-in local extractors.
     public static let supportedExtensions: Set<String> = [
         "txt", "text", "md", "markdown", "mdown", "csv", "tsv", "html", "htm", "rtf",
@@ -42,7 +55,7 @@ public struct DocumentExtractor: Sendable {
             switch ext {
             case "pdf": return try extractPDF(document: PDFDocument(url: url), performOCR: performOCR)
             case "png", "jpg", "jpeg", "tiff", "tif", "heic", "webp", "bmp":
-                return try extractImage(source: CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary), performOCR: performOCR)
+                return try extractImage(source: CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary), byteCount: size, performOCR: performOCR)
             case "docx", "xlsx", "pptx":
                 var archive = try OfficeArchive(url: url, size: size)
                 return try extractOffice(archive: &archive, kind: ext)
@@ -84,7 +97,7 @@ public struct DocumentExtractor: Sendable {
             switch ext {
             case "pdf": return try extractPDF(document: PDFDocument(data: data), performOCR: performOCR)
             case "png", "jpg", "jpeg", "tiff", "tif", "heic", "webp", "bmp":
-                return try extractImage(source: CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary), performOCR: performOCR)
+                return try extractImage(source: CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary), byteCount: data.count, performOCR: performOCR)
             case "docx", "xlsx", "pptx":
                 var archive = try OfficeArchive(data: data)
                 return try extractOffice(archive: &archive, kind: ext)
@@ -443,14 +456,19 @@ private extension DocumentExtractor {
         return builder.result(detail: builder.passages.isEmpty ? "No readable text was found in the PDF." : nil)
     }
 
-    func extractImage(source: CGImageSource?, performOCR: Bool) throws -> ExtractionResult {
-        guard performOCR else { return ExtractionResult(passages: [], status: .needsOCR, detail: "Enable OCR to recognize text in this image.") }
+    func extractImage(source: CGImageSource?, byteCount: Int? = nil, performOCR: Bool) throws -> ExtractionResult {
+        guard performOCR else { return ExtractionResult(passages: [], status: .needsOCR, detail: "Enable Image OCR to recognize text in this image.") }
+        if let byteCount, byteCount < Self.minimumOCRImageBytes {
+            return ExtractionResult(passages: [], status: .indexed, detail: "Skipped OCR for small image (< 15 KB).")
+        }
         guard let source else {
             throw ReadFailure.invalid("The image could not be decoded.")
         }
         var builder = PassageBuilder()
+        var skippedTinyFrames = 0
         let frameCount = CGImageSourceGetCount(source)
-        for index in 0..<min(frameCount, Limits.ocrPages) {
+        let inspectedFrames = min(frameCount, Limits.ocrPages)
+        for index in 0..<inspectedFrames {
             try Task.checkCancellation()
             guard !builder.full else { builder.limited = true; break }
             try autoreleasepool {
@@ -459,6 +477,10 @@ private extension DocumentExtractor {
                 let height = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue ?? 0
                 guard width > 0, height > 0, width * height <= 100_000_000 else {
                     throw ReadFailure.limit("Image dimensions exceed the 100 megapixel OCR limit.")
+                }
+                if Int(width) < Self.minimumOCRImageDimension || Int(height) < Self.minimumOCRImageDimension {
+                    skippedTinyFrames += 1
+                    return
                 }
                 let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                               kCGImageSourceCreateThumbnailWithTransform: true,
@@ -469,6 +491,9 @@ private extension DocumentExtractor {
                 }
                 builder.append(try recognize(image), location: frameCount > 1 ? "Image \(index + 1) · OCR" : "Image · OCR", page: frameCount > 1 ? index + 1 : nil)
             }
+        }
+        if builder.passages.isEmpty && skippedTinyFrames > 0 && skippedTinyFrames == inspectedFrames {
+            return ExtractionResult(passages: [], status: .indexed, detail: "Skipped OCR for small image (< 128×128 px).")
         }
         builder.limited = builder.limited || frameCount > Limits.ocrPages
         return builder.result(detail: builder.passages.isEmpty ? "OCR found no readable text." : nil)

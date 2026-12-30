@@ -194,13 +194,14 @@ struct SourceSettingsView: View {
             }
             Form {
                 TextField("Display name", text: $source.name)
-                Toggle("Extract text from scans and images", isOn: $source.ocrEnabled)
+                Toggle("Extract text from scanned PDFs (PDF OCR)", isOn: $source.ocrEnabled)
+                Toggle("Extract text from images (Image OCR)", isOn: $source.imageOCREnabled)
                 Toggle("Show cached passages while offline", isOn: $source.allowsOfflineContent)
                 Toggle("Treat as backup location", isOn: Binding(
                     get: { source.role == .backup },
                     set: { source.role = $0 ? .backup : .primary }
                 ))
-            }.formStyle(.grouped).scrollDisabled(true).frame(height: 196)
+            }.formStyle(.grouped).scrollDisabled(true).frame(height: 236)
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("Ignore categories").font(.system(size: 12, weight: .semibold))

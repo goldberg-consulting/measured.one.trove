@@ -213,11 +213,22 @@ final class ReaderPolishAndProgressTests: XCTestCase {
 
         // Switching to OCR phase resets the phase timer so ETA does not inherit the text phase rate.
         let ocrStart = tracker.update(
-            with: IndexProgress(sourceID: "s1", phase: "Recognizing scanned text", discovered: 100, processed: 35, currentPath: "scans/p1.png"),
+            with: IndexProgress(sourceID: "s1", phase: "Recognizing scanned text", discovered: 20, processed: 0, currentPath: "scans/p1.pdf", phaseTotal: 20),
             now: t0.addingTimeInterval(12)
         )
         XCTAssertNil(ocrStart.etaText)
-        XCTAssertEqual(ocrStart.currentFileName, "p1.png")
+        XCTAssertEqual(ocrStart.currentFileName, "p1.pdf")
+        XCTAssertEqual(ocrStart.countsText, "0 / 20 files")
+        XCTAssertEqual(ocrStart.percentageText, "0%")
+
+        // 10 seconds later, 10 of 20 OCR jobs finished -> 50%, ~10s left (scoped strictly to OCR phaseTotal, not total discovered files).
+        let ocrMid = tracker.update(
+            with: IndexProgress(sourceID: "s1", phase: "Recognizing scanned text", discovered: 1_000_000, processed: 10, currentPath: "scans/p10.pdf", phaseTotal: 20),
+            now: t0.addingTimeInterval(22)
+        )
+        XCTAssertEqual(ocrMid.percentageText, "50%")
+        XCTAssertEqual(ocrMid.countsText, "10 / 20 files")
+        XCTAssertEqual(ocrMid.etaText, "~10s left")
     }
 
     // MARK: - PDF Highlight Matching

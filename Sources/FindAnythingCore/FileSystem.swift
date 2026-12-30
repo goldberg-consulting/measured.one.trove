@@ -192,6 +192,12 @@ enum LocalFiles {
         }
         return results
     }
+    static func deviceID(of url: URL) -> dev_t? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        return info.st_dev
+    }
+
     static func list(_ directory: URL, excluding matcher: ExclusionMatcher? = nil, relativePrefix: String = "") throws -> [DirectoryEntry] {
         guard directory.resolvingSymlinksInPath().path == directory.standardizedFileURL.path else { throw DatabaseError(message:"A folder was redirected through a symbolic link. It was not scanned.") }
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .attributeModificationDateKey]
@@ -204,11 +210,19 @@ enum LocalFiles {
         root: URL,
         excluding matcher: ExclusionMatcher,
         relativePrefix: String,
-        noIndexCache: NoIndexDirectoryCache? = nil
+        noIndexCache: NoIndexDirectoryCache? = nil,
+        rootDeviceID: dev_t? = nil,
+        deviceIDProvider: @Sendable (URL) -> dev_t? = LocalFiles.deviceID
     ) throws -> [DirectoryEntry]? {
         if IgnoreRules.isSkippedSystemPath(relativePrefix)
             || IgnoreRules.isSkippedSystemPath(directory.path)
+            || IgnoreRules.isSkippedBundlePath(relativePrefix)
             || (!relativePrefix.isEmpty && matcher.matchesRelativePath(relativePrefix)) {
+            return nil
+        }
+        if let rootDeviceID, !relativePrefix.isEmpty,
+           let directoryDeviceID = deviceIDProvider(directory),
+           directoryDeviceID != rootDeviceID {
             return nil
         }
         if IgnoreRules.hasDirectorySkipAncestor(relativePath: relativePrefix, root: root, cache: noIndexCache) { return nil }
@@ -218,10 +232,24 @@ enum LocalFiles {
         let hasMarker = IgnoreRules.containsDirectorySkipMarker(entryNames: urls.map { $0.lastPathComponent })
         noIndexCache?.record(relativePath: relativePrefix, hasMarker: hasMarker)
         if hasMarker { return nil }
-        return try buildDirectoryEntries(urls, keys: keys, excluding: matcher, relativePrefix: relativePrefix)
+        return try buildDirectoryEntries(
+            urls,
+            keys: keys,
+            excluding: matcher,
+            relativePrefix: relativePrefix,
+            rootDeviceID: rootDeviceID,
+            deviceIDProvider: deviceIDProvider
+        )
     }
 
-    private static func buildDirectoryEntries(_ urls: [URL], keys: Set<URLResourceKey>, excluding matcher: ExclusionMatcher?, relativePrefix: String) throws -> [DirectoryEntry] {
+    private static func buildDirectoryEntries(
+        _ urls: [URL],
+        keys: Set<URLResourceKey>,
+        excluding matcher: ExclusionMatcher?,
+        relativePrefix: String,
+        rootDeviceID: dev_t? = nil,
+        deviceIDProvider: @Sendable (URL) -> dev_t? = LocalFiles.deviceID
+    ) throws -> [DirectoryEntry] {
         var entries: [DirectoryEntry] = []
         entries.reserveCapacity(urls.count)
         for url in urls {
@@ -234,8 +262,14 @@ enum LocalFiles {
                 continue
             }
             let values = try url.resourceValues(forKeys: keys)
+            let isDirectory = values.isDirectory == true
             let isRegular = values.isRegularFile == true
             let isSymlink = values.isSymbolicLink == true
+            if isDirectory && !isSymlink, let rootDeviceID,
+               let childDeviceID = deviceIDProvider(url),
+               childDeviceID != rootDeviceID {
+                continue
+            }
             let stamp: FileStamp?
             if isRegular && !isSymlink,
                let size = values.fileSize,
@@ -245,7 +279,7 @@ enum LocalFiles {
             } else {
                 stamp = nil
             }
-            entries.append(DirectoryEntry(url: url, isDirectory: values.isDirectory == true, isRegular: isRegular, isSymlink: isSymlink, stamp: stamp))
+            entries.append(DirectoryEntry(url: url, isDirectory: isDirectory, isRegular: isRegular, isSymlink: isSymlink, stamp: stamp))
         }
         return entries
     }
