@@ -6,20 +6,24 @@ struct IndexingProgressSnapshot: Equatable, Sendable {
     let phase: String
     let discovered: Int
     let processed: Int
+    let phaseTotal: Int?
     let fraction: Double?
     let percentageText: String?
     let currentFileName: String?
     let currentPath: String
     let etaText: String?
 
+    var effectiveTotal: Int { phaseTotal ?? discovered }
+
     var countsText: String {
-        if fraction != nil, discovered > 0 {
-            return "\(processed.formatted()) / \(discovered.formatted()) files"
+        let total = effectiveTotal
+        if fraction != nil, total > 0 {
+            return "\(processed.formatted()) / \(total.formatted()) files"
         }
         if phase.lowercased().hasPrefix("discovering"), discovered > 0 {
             return "\(discovered.formatted()) discovered"
         }
-        return "\(processed.formatted()) processed · \(discovered.formatted()) discovered"
+        return "\(processed.formatted()) processed · \(total.formatted()) discovered"
     }
 }
 
@@ -33,8 +37,9 @@ enum IndexingProgressFormatting {
     }
 
     static func fraction(for progress: IndexProgress) -> Double? {
-        guard progress.discovered > 0, isDeterminatePhase(progress.phase) else { return nil }
-        return min(1.0, max(0.0, Double(progress.processed) / Double(progress.discovered)))
+        let total = progress.effectiveTotal
+        guard total > 0, isDeterminatePhase(progress.phase) else { return nil }
+        return min(1.0, max(0.0, Double(progress.processed) / Double(total)))
     }
 
     static func percentageText(for fraction: Double) -> String {
@@ -87,8 +92,9 @@ struct IndexingProgressTracker: Sendable {
         let percentageText = fraction.map(IndexingProgressFormatting.percentageText)
         let fileName = IndexingProgressFormatting.currentFileName(from: progress.currentPath)
 
+        let total = progress.effectiveTotal
         var etaText: String?
-        if fraction != nil, progress.discovered > 0, progress.processed < progress.discovered {
+        if fraction != nil, total > 0, progress.processed < total {
             let phaseChanged = activeSourceID != progress.sourceID || activePhase != progress.phase
             let processedReset = progress.processed < phaseStartProcessed
             if phaseChanged || processedReset || phaseStartedAt == nil {
@@ -102,7 +108,7 @@ struct IndexingProgressTracker: Sendable {
                 if elapsed >= 1.5, delta >= 2 {
                     let rate = Double(delta) / elapsed
                     if rate > 0 {
-                        let remaining = Double(progress.discovered - progress.processed)
+                        let remaining = Double(total - progress.processed)
                         etaText = IndexingProgressFormatting.formatETA(remaining / rate)
                     }
                 }
@@ -119,6 +125,7 @@ struct IndexingProgressTracker: Sendable {
             phase: progress.phase,
             discovered: progress.discovered,
             processed: progress.processed,
+            phaseTotal: progress.phaseTotal,
             fraction: fraction,
             percentageText: percentageText,
             currentFileName: fileName,

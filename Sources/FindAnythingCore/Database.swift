@@ -60,6 +60,7 @@ final class Database {
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL,
                 availability TEXT NOT NULL, last_scan REAL, last_error TEXT, exclusions TEXT NOT NULL,
                 offline_content INTEGER NOT NULL DEFAULT 1, ocr INTEGER NOT NULL DEFAULT 1,
+                image_ocr INTEGER NOT NULL DEFAULT 0,
                 identity TEXT NOT NULL, bookmark BLOB, paused INTEGER NOT NULL DEFAULT 0, scan_generation TEXT, scan_incomplete INTEGER NOT NULL DEFAULT 0
             );
             CREATE UNIQUE INDEX IF NOT EXISTS sources_identity ON sources(identity);
@@ -162,6 +163,9 @@ final class Database {
         if try !rows("PRAGMA table_info(sources)").contains(where: { $0.string("name") == "role" }) {
             try execute("ALTER TABLE sources ADD COLUMN role TEXT NOT NULL DEFAULT 'primary'")
         }
+        if try !rows("PRAGMA table_info(sources)").contains(where: { $0.string("name") == "image_ocr" }) {
+            try execute("ALTER TABLE sources ADD COLUMN image_ocr INTEGER NOT NULL DEFAULT 0")
+        }
         if try !rows("PRAGMA table_info(files)").contains(where: { $0.string("name") == "ctime" }) {
             try execute("ALTER TABLE files ADD COLUMN ctime REAL NOT NULL DEFAULT 0")
         }
@@ -246,6 +250,48 @@ final class Database {
                 try execute("INSERT OR REPLACE INTO settings(key,value) VALUES('default-pruned-dirs-v3','1')")
             }
         }
+        if try rows("SELECT key FROM settings WHERE key='default-pruned-dirs-v4'").isEmpty {
+            let v1Default: Set<String> = Set([
+                ".git", ".hg", ".svn",
+                "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
+                "target", ".build", ".swiftpm", "DerivedData",
+                ".next", ".nuxt", ".turbo", ".parcel-cache",
+                "Pods", ".gradle", ".cargo", ".terraform", ".cache",
+                ".DS_Store"
+            ])
+            let v2Default: Set<String> = Set([
+                ".git", ".hg", ".svn",
+                "target", ".build"
+            ] + IgnoreRules.defaultInstallableDirectoryExclusions + [".DS_Store"])
+            let v3MacOSSystem = IgnoreRules.defaultMacOSSystemExclusions.filter {
+                !["Volumes", "private/tmp", "tmp"].contains($0)
+            }
+            let v3Default: Set<String> = Set([
+                ".git", ".hg", ".svn",
+                "target", ".build"
+            ] + IgnoreRules.defaultInstallableDirectoryExclusions
+              + IgnoreRules.defaultEmailAndCalendarExclusions
+              + v3MacOSSystem
+              + IgnoreRules.defaultUserLibraryAndTeXExclusions
+              + [".DS_Store"])
+            let previousDefaults: [Set<String>] = [
+                Set([".git", ".build", ".DS_Store"]),
+                Set([".git", "node_modules", ".build", ".DS_Store"]),
+                v1Default,
+                v2Default,
+                v3Default
+            ]
+            try transaction {
+                let updated = String(decoding: try JSONEncoder().encode(SourceRecord.defaultExclusions), as: UTF8.self)
+                for row in try rows("SELECT id,exclusions FROM sources") {
+                    guard let data = row.string("exclusions").data(using: .utf8),
+                          let exclusions = try? JSONDecoder().decode([String].self, from: data),
+                          previousDefaults.contains(Set(exclusions)) else { continue }
+                    try execute("UPDATE sources SET exclusions=? WHERE id=?", [.text(updated), .text(row.string("id"))])
+                }
+                try execute("INSERT OR REPLACE INTO settings(key,value) VALUES('default-pruned-dirs-v4','1')")
+            }
+        }
         try executeScript("""
             CREATE INDEX IF NOT EXISTS files_name_lower ON files(lower(name));
             CREATE VIRTUAL TABLE IF NOT EXISTS file_name_grams USING fts5(name,content='files',content_rowid='id',tokenize='trigram');
@@ -269,6 +315,7 @@ final class Database {
         try migrateFolderFTSIfNeeded()
         try migrateStatsCountersIfNeeded()
         try migrateFTSPorterIfNeeded()
+        try migrateOCRQueueCleanupIfNeeded()
         try enableFTSSecureDeletion()
     }
 
@@ -553,6 +600,70 @@ final class Database {
             clearStatementCache()
         } else {
             try execute("INSERT OR IGNORE INTO settings(key,value) VALUES('fts-porter-v1','1')")
+        }
+    }
+
+    private func migrateOCRQueueCleanupIfNeeded() throws {
+        guard try rows("SELECT key FROM settings WHERE key='ocr-queue-cleanup-v1'").isEmpty else { return }
+        let imageExts = DocumentExtractor.imageExtensions.sorted()
+        let imagePlaceholders = imageExts.map { _ in "?" }.joined(separator: ",")
+        let imageArgs = imageExts.map(SQLValue.text)
+        let stalePathPredicate = """
+            (
+                source_id IN (SELECT id FROM sources WHERE kind='local' AND (path='/' OR rtrim(path, '/')=''))
+                AND (relative_path='Volumes' OR relative_path LIKE 'Volumes/%')
+            )
+            OR lower(relative_path)='private/tmp'
+            OR lower(relative_path) LIKE 'private/tmp/%'
+            OR lower(relative_path) LIKE '%/private/tmp'
+            OR lower(relative_path) LIKE '%/private/tmp/%'
+            OR lower(relative_path) LIKE '%.photoslibrary'
+            OR lower(relative_path) LIKE '%.photoslibrary/%'
+            OR lower(relative_path) LIKE '%.photolibrary'
+            OR lower(relative_path) LIKE '%.photolibrary/%'
+            OR lower(relative_path)='.@__thumb'
+            OR lower(relative_path) LIKE '.@\\_\\_thumb/%' ESCAPE '\\'
+            OR lower(relative_path) LIKE '%/.@\\_\\_thumb' ESCAPE '\\'
+            OR lower(relative_path) LIKE '%/.@\\_\\_thumb/%' ESCAPE '\\'
+            OR lower(relative_path)='@eadir'
+            OR lower(relative_path) LIKE '@eadir/%'
+            OR lower(relative_path) LIKE '%/@eadir'
+            OR lower(relative_path) LIKE '%/@eadir/%'
+            """
+        try transaction {
+            try execute("UPDATE sources SET ocr=0, image_ocr=0 WHERE kind='network' OR role='backup'")
+            try execute("DELETE FROM scan_directories WHERE \(stalePathPredicate)")
+            try execute("DELETE FROM folders WHERE \(stalePathPredicate)")
+            try execute("DELETE FROM files WHERE \(stalePathPredicate)")
+            try execute("DELETE FROM contents WHERE NOT EXISTS(SELECT 1 FROM files WHERE files.content_id=contents.id)")
+            try execute("""
+                DELETE FROM jobs
+                WHERE phase='ocr' AND file_id IN (
+                    SELECT f.id
+                    FROM files f
+                    JOIN sources s ON s.id=f.source_id
+                    WHERE (s.ocr=0 AND s.image_ocr=0)
+                       OR (s.image_ocr=0 AND lower(f.ext) IN (\(imagePlaceholders)))
+                       OR (s.ocr=0 AND lower(f.ext) NOT IN (\(imagePlaceholders)))
+                )
+                """, imageArgs + imageArgs)
+            try execute("""
+                UPDATE files
+                SET status='needsOCR', detail='Enable Image OCR in source settings to recognize text in this image.'
+                WHERE status='queued'
+                  AND lower(ext) IN (\(imagePlaceholders))
+                  AND source_id IN (SELECT id FROM sources WHERE image_ocr=0)
+                """, imageArgs)
+            try execute("""
+                DELETE FROM jobs
+                WHERE phase='text' AND file_id IN (
+                    SELECT f.id
+                    FROM files f
+                    JOIN sources s ON s.id=f.source_id
+                    WHERE s.image_ocr=0 AND lower(f.ext) IN (\(imagePlaceholders))
+                )
+                """, imageArgs)
+            try execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ocr-queue-cleanup-v1','1')")
         }
     }
 

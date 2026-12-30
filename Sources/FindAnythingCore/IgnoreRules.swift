@@ -28,6 +28,17 @@ public enum IgnoreRules {
         ".vol"
     ]
 
+    /// Package/bundle extensions whose internal directories should never be crawled.
+    public static let skippedBundleExtensions: Set<String> = [
+        "app",
+        "framework",
+        "bundle",
+        "xpc",
+        "appex",
+        "photoslibrary",
+        "photolibrary"
+    ]
+
     /// Unambiguous package-manager, runtime, virtual-environment, and build-cache directories
     /// matched case-insensitively on any path segment.
     public static let ignoredDirectoryNamesLowercased: Set<String> = [
@@ -140,7 +151,9 @@ public enum IgnoreRules {
         ".orbstack",
         ".vagrant",
         ".cache",
-        ".trash"
+        ".trash",
+        ".@__thumb",
+        "@eadir"
     ]
 
     /// Tool-specific capitalized directory names matched case-sensitively so ordinary lowercase
@@ -240,6 +253,18 @@ public enum IgnoreRules {
         guard !path.isEmpty else { return false }
         for component in path.split(separator: "/") where skippedSystemDirectoryNames.contains(String(component)) {
             return true
+        }
+        return false
+    }
+
+    /// Returns true when any path segment is a skipped package/bundle directory such as `.app` or `.photoslibrary`.
+    public static func isSkippedBundlePath(_ path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        for component in path.split(separator: "/") {
+            let ext = (String(component) as NSString).pathExtension.lowercased()
+            if !ext.isEmpty && skippedBundleExtensions.contains(ext) {
+                return true
+            }
         }
         return false
     }
@@ -393,13 +418,20 @@ public enum IgnoreRules {
         "*.olk14Attachment", "*.olk15Attachment"
     ]
 
+    /// Default exclusion patterns for NAS thumbnail and extended-attribute metadata stores (QNAP, Synology).
+    public static let defaultNASMetadataExclusions: [String] = [
+        ".@__thumb",
+        "@eaDir"
+    ]
+
     /// Toggleable exclusion patterns for macOS OS/system subtrees and system telemetry/metadata files.
     /// Uses multi-segment macOS paths so personal folders like `Documents/System` or `Documents/Library` stay indexed.
     public static let defaultMacOSSystemExclusions: [String] = [
+        "Volumes",
         "System/Library", "System/Volumes", "System/DriverKit", "System/iOSSupport",
         "System/KernelKit", "System/Cryptexes",
         "usr/share", "usr/bin", "usr/sbin", "usr/lib", "usr/libexec", "usr/include", "usr/standalone", "usr/local",
-        "private/var", "private/etc",
+        "private/var", "private/etc", "private/tmp", "tmp",
         "Library/Audio", "Library/WebServer", "Library/Documentation", "Library/User Template",
         "Library/Ruby", "Library/Apple", "Library/Updates", "Library/ColorSync",
         "Library/Extensions", "Library/SystemExtensions", "Library/StagedExtensions",
