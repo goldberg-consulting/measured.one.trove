@@ -3,14 +3,43 @@ import CryptoKit
 import Darwin
 
 struct FileStamp: Equatable, Sendable {
+    static let datalessFlag: UInt32 = 0x4000_0000 // SF_DATALESS in <sys/stat.h>
+
     var size: Int64
     var modified: Date
     var changed: Date
+    var isDataless: Bool = false
+
+    /// Content stability check: compares `(size, modified)` while ignoring `ctime`-only bumps
+    /// (such as iCloud materialization or extended-attribute updates) that do not alter file bytes.
+    func matchesContent(_ other: FileStamp) -> Bool {
+        size == other.size && abs(modified.timeIntervalSince1970 - other.modified.timeIntervalSince1970) <= 0.000001
+    }
+
     static func read(_ url: URL) throws -> FileStamp {
         var info = stat()
         guard lstat(url.path,&info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO) }
         guard info.st_mode & S_IFMT == S_IFREG else { throw DatabaseError(message:"The source is no longer a regular file.") }
-        return FileStamp(size:Int64(info.st_size), modified:Date(timeIntervalSince1970:Double(info.st_mtimespec.tv_sec)+Double(info.st_mtimespec.tv_nsec)/1e9), changed:Date(timeIntervalSince1970:Double(info.st_ctimespec.tv_sec)+Double(info.st_ctimespec.tv_nsec)/1e9))
+        return FileStamp(
+            size: Int64(info.st_size),
+            modified: Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9),
+            changed: Date(timeIntervalSince1970: Double(info.st_ctimespec.tv_sec) + Double(info.st_ctimespec.tv_nsec) / 1e9),
+            isDataless: (info.st_flags & Self.datalessFlag) != 0
+        )
+    }
+}
+
+enum IndexingReadError: LocalizedError, Sendable {
+    case cloudEvicted
+    case exceedsSizeLimit(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .cloudEvicted:
+            return LocalFiles.cloudEvictedDetail
+        case .exceedsSizeLimit(let detail):
+            return detail
+        }
     }
 }
 
@@ -53,14 +82,14 @@ struct ReadForIndexingResult: Sendable {
 }
 
 /// Precompiled exclusion matcher for fast O(1) directory and filename pruning during Phase 1 walks.
-struct ExclusionMatcher: Sendable {
+public struct ExclusionMatcher: Sendable {
     let exactNames: Set<String>
     let globNames: [String]
     let directoryOnlyGlobNames: [String]
     let pathPatterns: [String]
     let pathSequences: [[String]]
 
-    init(patterns: [String]) {
+    public init(patterns: [String]) {
         var exact = Set<String>()
         var globs: [String] = []
         var dirOnlyGlobs: [String] = []
@@ -141,7 +170,7 @@ struct ExclusionMatcher: Sendable {
         return false
     }
 
-    func matchesRelativePath(_ relative: String) -> Bool {
+    public func matchesRelativePath(_ relative: String) -> Bool {
         guard !relative.isEmpty else { return false }
         if IgnoreRules.shouldIgnore(relativePath: relative) { return true }
         guard !isEmpty else { return false }
@@ -174,6 +203,21 @@ struct ExclusionMatcher: Sendable {
 enum LocalFiles {
     static let maximumFileBytes: Int64 = 64 * 1024 * 1024
     static let inlineMemoryLimit: Int64 = 8 * 1024 * 1024
+    static let cloudEvictedDetail = "Stored in iCloud and not downloaded locally. Filename and metadata remain searchable."
+
+    static func isDataless(_ url: URL) -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return false }
+        return (info.st_flags & FileStamp.datalessFlag) != 0
+    }
+
+    static func isCoveredByPrefixes(_ relative: String, prefixes: [String]) -> Bool {
+        guard !prefixes.isEmpty, !relative.isEmpty else { return false }
+        for prefix in prefixes {
+            if relative == prefix || relative.hasPrefix(prefix + "/") { return true }
+        }
+        return false
+    }
     static func networkRemounts(identity: String) -> [URL] {
         var mounts: UnsafeMutablePointer<statfs>?
         let count = getmntinfo_r_np(&mounts,MNT_NOWAIT)
@@ -212,11 +256,13 @@ enum LocalFiles {
         relativePrefix: String,
         noIndexCache: NoIndexDirectoryCache? = nil,
         rootDeviceID: dev_t? = nil,
-        deviceIDProvider: @Sendable (URL) -> dev_t? = LocalFiles.deviceID
+        deviceIDProvider: @Sendable (URL) -> dev_t? = LocalFiles.deviceID,
+        coveredPrefixes: [String] = []
     ) throws -> [DirectoryEntry]? {
         if IgnoreRules.isSkippedSystemPath(relativePrefix)
             || IgnoreRules.isSkippedSystemPath(directory.path)
             || IgnoreRules.isSkippedBundlePath(relativePrefix)
+            || Self.isCoveredByPrefixes(relativePrefix, prefixes: coveredPrefixes)
             || (!relativePrefix.isEmpty && matcher.matchesRelativePath(relativePrefix)) {
             return nil
         }
@@ -238,7 +284,8 @@ enum LocalFiles {
             excluding: matcher,
             relativePrefix: relativePrefix,
             rootDeviceID: rootDeviceID,
-            deviceIDProvider: deviceIDProvider
+            deviceIDProvider: deviceIDProvider,
+            coveredPrefixes: coveredPrefixes
         )
     }
 
@@ -248,7 +295,8 @@ enum LocalFiles {
         excluding matcher: ExclusionMatcher?,
         relativePrefix: String,
         rootDeviceID: dev_t? = nil,
-        deviceIDProvider: @Sendable (URL) -> dev_t? = LocalFiles.deviceID
+        deviceIDProvider: @Sendable (URL) -> dev_t? = LocalFiles.deviceID,
+        coveredPrefixes: [String] = []
     ) throws -> [DirectoryEntry] {
         var entries: [DirectoryEntry] = []
         entries.reserveCapacity(urls.count)
@@ -256,6 +304,7 @@ enum LocalFiles {
             let name = url.lastPathComponent
             if IgnoreRules.skippedSystemDirectoryNames.contains(name) { continue }
             let relative = relativePrefix.isEmpty ? name : relativePrefix + "/" + name
+            if Self.isCoveredByPrefixes(relative, prefixes: coveredPrefixes) { continue }
             if let matcher {
                 if matcher.matchesChild(name: name, relativePath: relative) { continue }
             } else if IgnoreRules.shouldIgnoreFile(name: name) {
@@ -296,12 +345,36 @@ enum LocalFiles {
         return false
     }
 
+    static func isNotFoundError(_ error: Error) -> Bool {
+        let value = error as NSError
+        if value.domain == NSPOSIXErrorDomain { return value.code == Int(ENOENT) }
+        if value.domain == NSCocoaErrorDomain { return [NSFileReadNoSuchFileError, NSFileNoSuchFileError].contains(value.code) }
+        if let underlying = value.userInfo[NSUnderlyingErrorKey] as? Error { return isNotFoundError(underlying) }
+        return false
+    }
+
     /// Reads and hashes files <= 8 MiB entirely in memory without touching /tmp.
-    /// Larger files (up to 64 MiB) are stream-hashed first so cache hits never touch /tmp.
+    /// Larger files (up to 64 MiB for containers) are stream-hashed first so cache hits never touch /tmp.
     static func readForIndexing(_ url: URL, root: URL) throws -> ReadForIndexingResult {
+        try readForIndexing(url, root: root, isDataless: nil, afterReadHook: nil)
+    }
+
+    static func readForIndexing(
+        _ url: URL,
+        root: URL,
+        isDataless: (@Sendable (URL) -> Bool)?,
+        afterReadHook: (@Sendable (URL) -> Void)?
+    ) throws -> ReadForIndexingResult {
         guard url.resolvingSymlinksInPath().path == url.standardizedFileURL.path else { throw POSIXError(.EACCES) }
         let before = try FileStamp.read(url)
-        guard before.size <= maximumFileBytes else { throw DatabaseError(message:"Content exceeds the current 64 MiB per-file limit. Filename and metadata remain searchable.") }
+        if before.isDataless || (isDataless?(url) ?? false) {
+            throw IndexingReadError.cloudEvicted
+        }
+        let ext = url.pathExtension.lowercased()
+        let limit = DocumentExtractor.maximumBytes(forExtension: ext)
+        guard before.size <= limit else {
+            throw IndexingReadError.exceedsSizeLimit(DocumentExtractor.sizeLimitDetail(forExtension: ext))
+        }
         let reader = try openWithinRoot(url, root: root)
         defer { try? reader.close() }
         var hash = SHA256()
@@ -314,7 +387,9 @@ enum LocalFiles {
         while let data = try reader.read(upToCount: 1024 * 1024), !data.isEmpty {
             try Task.checkCancellation()
             count += Int64(data.count)
-            guard count <= maximumFileBytes else { throw DatabaseError(message:"File grew beyond the content size limit during indexing.") }
+            guard count <= limit else {
+                throw IndexingReadError.exceedsSizeLimit(DocumentExtractor.sizeLimitDetail(forExtension: ext))
+            }
             hash.update(data: data)
             if keepInMemory && count <= inlineMemoryLimit {
                 buffer.append(data)
@@ -322,17 +397,32 @@ enum LocalFiles {
                 buffer.removeAll(keepingCapacity: false)
             }
         }
-        guard before == (try FileStamp.read(url)), count == before.size else { throw DatabaseError(message:"File changed while it was being read. It will be retried.") }
+        afterReadHook?(url)
+        let after = try FileStamp.read(url)
+        guard before.matchesContent(after), count == before.size else {
+            throw DatabaseError(message: "File changed while it was being read. It will be retried.")
+        }
         let digest = hash.finalize().map { String(format:"%02x",$0) }.joined()
         let payload: IndexedFilePayload = (keepInMemory && count <= inlineMemoryLimit) ? .inMemory(buffer) : .streamed
-        return ReadForIndexingResult(payload: payload, hash: digest, stamp: before)
+        return ReadForIndexingResult(payload: payload, hash: digest, stamp: after)
     }
 
     /// Snapshot only selected, bounded files (> 8 MiB cache misses). Hash and extractor observe the same bytes.
-    static func snapshot(_ url: URL, root: URL) throws -> (url: URL, hash: String, stamp: FileStamp) {
+    static func snapshot(
+        _ url: URL,
+        root: URL,
+        isDataless: (@Sendable (URL) -> Bool)? = nil
+    ) throws -> (url: URL, hash: String, stamp: FileStamp) {
         guard url.resolvingSymlinksInPath().path == url.standardizedFileURL.path else { throw POSIXError(.EACCES) }
         let before = try FileStamp.read(url)
-        guard before.size <= maximumFileBytes else { throw DatabaseError(message:"Content exceeds the current 64 MiB per-file limit. Filename and metadata remain searchable.") }
+        if before.isDataless || (isDataless?(url) ?? false) {
+            throw IndexingReadError.cloudEvicted
+        }
+        let ext = url.pathExtension.lowercased()
+        let limit = DocumentExtractor.maximumBytes(forExtension: ext)
+        guard before.size <= limit else {
+            throw IndexingReadError.exceedsSizeLimit(DocumentExtractor.sizeLimitDetail(forExtension: ext))
+        }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("FindAnything-"+UUID().uuidString,isDirectory:true)
         try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         let snapshot = folder.appendingPathComponent(url.lastPathComponent)
@@ -347,12 +437,17 @@ enum LocalFiles {
             while let data = try reader.read(upToCount:1024*1024), !data.isEmpty {
                 try Task.checkCancellation()
                 count += Int64(data.count)
-                guard count <= maximumFileBytes else { throw DatabaseError(message:"File grew beyond the content size limit during indexing.") }
+                guard count <= limit else {
+                    throw IndexingReadError.exceedsSizeLimit(DocumentExtractor.sizeLimitDetail(forExtension: ext))
+                }
                 hash.update(data:data)
                 try writer.write(contentsOf:data)
             }
-            guard before == (try FileStamp.read(url)), count == before.size else { throw DatabaseError(message:"File changed while it was being read. It will be retried.") }
-            return (snapshot,hash.finalize().map { String(format:"%02x",$0) }.joined(),before)
+            let after = try FileStamp.read(url)
+            guard before.matchesContent(after), count == before.size else {
+                throw DatabaseError(message: "File changed while it was being read. It will be retried.")
+            }
+            return (snapshot,hash.finalize().map { String(format:"%02x",$0) }.joined(),after)
         } catch {
             try? FileManager.default.removeItem(at:folder)
             throw error

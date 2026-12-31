@@ -17,9 +17,57 @@ public struct DocumentExtractor: Sendable {
         "png", "jpg", "jpeg", "tiff", "tif", "heic", "webp", "bmp"
     ]
 
+    /// Container document extensions allowed up to the 64 MiB per-file extraction cap.
+    public static let containerExtensions: Set<String> = [
+        "pdf", "docx", "xlsx", "pptx", "epub", "odt", "ods", "odp"
+    ]
+
     public static func isImageExtension(_ ext: String) -> Bool {
         imageExtensions.contains(ext.lowercased())
     }
+
+    public static func isContainerExtension(_ ext: String) -> Bool {
+        let lower = ext.lowercased()
+        return containerExtensions.contains(lower) || imageExtensions.contains(lower)
+    }
+
+    /// Per-format pre-Stage-A byte limit: 64 MiB for containers/images, 8 MiB for plain text/JSON/CSV/HTML/email.
+    public static func maximumBytes(forExtension ext: String) -> Int64 {
+        isContainerExtension(ext) ? Int64(Limits.fileBytes) : Int64(Limits.textBytes)
+    }
+
+    public static func sizeLimitDetail(forExtension ext: String) -> String {
+        if isContainerExtension(ext) {
+            return "Content exceeds the current 64 MiB per-file limit. Filename and metadata remain searchable."
+        }
+        return "File exceeds the 8 MiB text extraction limit. Filename and metadata remain searchable."
+    }
+
+    /// Extractor key stored in `contents.extractor`.
+    /// Default `.fast` preserves the canonical `1.0:<ext>:ocr` key for compatibility with existing caches.
+    public static func extractorID(extension ext: String, ocr: Bool, quality: OCRQuality = .fast) -> String {
+        let normalized = ext.lowercased()
+        let family = "\(version):\(normalized):"
+        guard ocr else { return family + "text" }
+        switch quality {
+        case .fast: return family + "ocr"
+        case .accurate: return family + "ocr:accurate"
+        }
+    }
+
+    /// Cached OCR extractor keys that satisfy a requested `OCRQuality` (ordered by preference).
+    public static func acceptableOCRExtractorIDs(extension ext: String, quality: OCRQuality) -> [String] {
+        let normalized = ext.lowercased()
+        let accurate = "\(version):\(normalized):ocr:accurate"
+        let fast = "\(version):\(normalized):ocr"
+        switch quality {
+        case .accurate: return [accurate]
+        case .fast: return [accurate, fast]
+        }
+    }
+
+    /// Maximum pixel dimension used when rasterizing PDF pages or decoding images for Vision OCR.
+    public static let ocrRenderDimension = Limits.imageDimension
 
     /// Tiny images below either threshold are skipped during Image OCR to avoid burning Vision OCR on icons/thumbnails.
     public static let minimumOCRImageBytes = 15 * 1_024
@@ -35,8 +83,48 @@ public struct DocumentExtractor: Sendable {
         "rs", "go", "java", "kt", "rb", "php", "sql", "css", "scss", "log", "tex", "rst"
     ]
 
+    public let ocrQuality: OCRQuality
+    public let ocrLanguages: [String]
+
     /// Creates an extractor with conservative per-document resource limits.
-    public init() {}
+    public init(ocrQuality: OCRQuality = .fast, ocrLanguages: [String]? = nil) {
+        self.ocrQuality = ocrQuality
+        self.ocrLanguages = Self.normalizeOCRLanguages(ocrLanguages ?? Self.defaultOCRLanguages())
+    }
+
+    public static func defaultOCRLanguages(preferredLanguages: [String] = Locale.preferredLanguages) -> [String] {
+        normalizeOCRLanguages(preferredLanguages)
+    }
+
+    private static func normalizeOCRLanguages(_ candidates: [String]) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for raw in candidates {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let tag = trimmed.replacingOccurrences(of: "_", with: "-")
+            let normalized = tag.lowercased() == "en" ? "en-US" : tag
+            if seen.insert(normalized.lowercased()).inserted {
+                result.append(normalized)
+            }
+            if result.count >= 3 { break }
+        }
+        return result.isEmpty ? ["en-US"] : result
+    }
+
+    /// Builds a configured Vision text recognition request for active indexing.
+    public static func makeTextRecognitionRequest(
+        quality: OCRQuality = .fast,
+        languages: [String] = defaultOCRLanguages()
+    ) -> VNRecognizeTextRequest {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = (quality == .accurate) ? .accurate : .fast
+        request.usesLanguageCorrection = (quality == .accurate)
+        request.automaticallyDetectsLanguage = false
+        request.recognitionLanguages = normalizeOCRLanguages(languages)
+        request.preferBackgroundProcessing = false
+        return request
+    }
 
     /// Extracts content and precise locations, optionally recognizing scanned pages and images.
     /// Files exceeding resource limits are reported as failed or partial, never as fully indexed.
@@ -163,12 +251,45 @@ private enum Limits {
     static let passageOverlap = 100
     static let rowBlockCharacters = 800
     static let sparsePDFTextCharacters = 40
-    static let ocrConcurrency = 3
+    static let ocrConcurrency = min(8, max(4, ProcessInfo.processInfo.activeProcessorCount / 2))
     static let pages = 1_000
     static let ocrPages = 100
-    static let imageDimension = 2_400
+    static let imageDimension = 1_600
     static let archiveEntries = 20_000
     static let cells = 100_000
+}
+
+private final class PDFOCRCoordinator: @unchecked Sendable {
+    static let sharedGate = DispatchSemaphore(value: Limits.ocrConcurrency)
+    static let queue = DispatchQueue(label: "local.findanything.vision-ocr", qos: .userInitiated, attributes: .concurrent)
+
+    private let lock = NSLock()
+    private var results: [Int: Result<String, Error>] = [:]
+    private var cancelled = false
+
+    func markCancelled() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func store(_ outcome: Result<String, Error>, for index: Int) {
+        lock.lock()
+        results[index] = outcome
+        lock.unlock()
+    }
+
+    func outcome(for index: Int) -> Result<String, Error>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return results[index]
+    }
 }
 
 private enum ReadFailure: LocalizedError {
@@ -355,13 +476,23 @@ private extension DocumentExtractor {
         struct PageItem {
             let pageNumber: Int
             let text: String
-            let imageForOCR: CGImage?
         }
 
         var pageItems: [PageItem] = []
         pageItems.reserveCapacity(totalPages)
+
+        let coordinator = PDFOCRCoordinator()
+        let group = DispatchGroup()
+        let singlePage = totalPages <= 1
+        defer {
+            coordinator.markCancelled()
+            group.wait()
+        }
+
         for index in 0..<totalPages {
             try Task.checkCancellation()
+            var needsAsyncImage: (itemIndex: Int, image: CGImage)?
+            var needsInlineImage: (itemIndex: Int, image: CGImage)?
             autoreleasepool {
                 guard let page = document.page(at: index) else { unreadablePages += 1; return }
                 let text = page.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -369,62 +500,74 @@ private extension DocumentExtractor {
                 if needsRecognition {
                     if performOCR && ocrCount < Limits.ocrPages {
                         ocrCount += 1
+                        if !singlePage {
+                            // Bound simultaneously live rasterized bitmaps and Vision requests across workers.
+                            PDFOCRCoordinator.sharedGate.wait()
+                        }
                         if let image = renderPDFPage(page) {
-                            pageItems.append(PageItem(pageNumber: index + 1, text: text, imageForOCR: image))
+                            let itemIndex = pageItems.count
+                            pageItems.append(PageItem(pageNumber: index + 1, text: text))
+                            if singlePage {
+                                needsInlineImage = (itemIndex, image)
+                            } else {
+                                needsAsyncImage = (itemIndex, image)
+                            }
                         } else {
+                            if !singlePage {
+                                PDFOCRCoordinator.sharedGate.signal()
+                            }
                             unreadablePages += 1
                             if !text.isEmpty {
-                                pageItems.append(PageItem(pageNumber: index + 1, text: text, imageForOCR: nil))
+                                pageItems.append(PageItem(pageNumber: index + 1, text: text))
                             }
                         }
                     } else {
                         missingPages += 1
                         if !text.isEmpty {
-                            pageItems.append(PageItem(pageNumber: index + 1, text: text, imageForOCR: nil))
+                            pageItems.append(PageItem(pageNumber: index + 1, text: text))
                         }
                     }
                 } else if !text.isEmpty {
-                    pageItems.append(PageItem(pageNumber: index + 1, text: text, imageForOCR: nil))
+                    pageItems.append(PageItem(pageNumber: index + 1, text: text))
+                }
+            }
+
+            if let inline = needsInlineImage {
+                let outcome: Result<String, Error>
+                do {
+                    outcome = .success(try recognize(inline.image))
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    outcome = .failure(error)
+                }
+                coordinator.store(outcome, for: inline.itemIndex)
+            } else if let asyncJob = needsAsyncImage {
+                let extractor = self
+                group.enter()
+                PDFOCRCoordinator.queue.async {
+                    defer {
+                        PDFOCRCoordinator.sharedGate.signal()
+                        group.leave()
+                    }
+                    if coordinator.isCancelled {
+                        coordinator.store(.failure(CancellationError()), for: asyncJob.itemIndex)
+                        return
+                    }
+                    let outcome: Result<String, Error> = autoreleasepool {
+                        do {
+                            return .success(try extractor.recognize(asyncJob.image))
+                        } catch {
+                            return .failure(error)
+                        }
+                    }
+                    coordinator.store(outcome, for: asyncJob.itemIndex)
                 }
             }
         }
 
-        // Run Vision OCR concurrently across up to 3 workers when multiple pages need OCR.
-        let ocrIndices = pageItems.indices.filter { pageItems[$0].imageForOCR != nil }
-        var ocrResults = [Int: Result<String, Error>]()
-        if ocrIndices.count == 1, let idx = ocrIndices.first, let image = pageItems[idx].imageForOCR {
-            do { ocrResults[idx] = .success(try recognize(image)) }
-            catch is CancellationError { throw CancellationError() }
-            catch { ocrResults[idx] = .failure(error) }
-        } else if ocrIndices.count > 1 {
-            let semaphore = DispatchSemaphore(value: Limits.ocrConcurrency)
-            let group = DispatchGroup()
-            let lock = NSLock()
-            let queue = DispatchQueue.global(qos: .utility)
-            for idx in ocrIndices {
-                try Task.checkCancellation()
-                guard let image = pageItems[idx].imageForOCR else { continue }
-                semaphore.wait()
-                group.enter()
-                queue.async {
-                    defer {
-                        semaphore.signal()
-                        group.leave()
-                    }
-                    let outcome: Result<String, Error>
-                    do {
-                        outcome = .success(try self.recognize(image))
-                    } catch {
-                        outcome = .failure(error)
-                    }
-                    lock.lock()
-                    ocrResults[idx] = outcome
-                    lock.unlock()
-                }
-            }
-            group.wait()
-            try Task.checkCancellation()
-        }
+        group.wait()
+        try Task.checkCancellation()
 
         for (idx, item) in pageItems.enumerated() {
             try Task.checkCancellation()
@@ -432,7 +575,7 @@ private extension DocumentExtractor {
             if !item.text.isEmpty {
                 builder.append(item.text, location: "Page \(item.pageNumber)", page: item.pageNumber)
             }
-            if let outcome = ocrResults[idx] {
+            if let outcome = coordinator.outcome(for: idx) {
                 switch outcome {
                 case .success(let recognized):
                     // Keep embedded text authoritative and append newly recognized image text.
@@ -501,11 +644,7 @@ private extension DocumentExtractor {
 
     func recognize(_ image: CGImage) throws -> String {
         try Task.checkCancellation()
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
-        request.automaticallyDetectsLanguage = true
-        request.preferBackgroundProcessing = true
+        let request = Self.makeTextRecognitionRequest(quality: ocrQuality, languages: ocrLanguages)
         do {
             try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
         } catch {

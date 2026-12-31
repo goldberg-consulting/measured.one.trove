@@ -22,6 +22,7 @@ private struct PendingExtractionJob: Sendable {
     let extractionFamily: String
     let extractor: String
     let ocr: Bool
+    let ocrQuality: OCRQuality
     let root: URL
     let canShortCircuitCache: Bool
 }
@@ -34,7 +35,14 @@ private struct ContentKey: Hashable, Sendable {
 private enum ReadOutcome: Sendable {
     case read(ReadForIndexingResult)
     case cachedHit(FileStamp)
+    case cloudEvicted(FileStamp?)
     case failed(Error)
+}
+
+private enum StampVerifyOutcome: Sendable {
+    case unchanged(FileStamp)
+    case changed
+    case missing
 }
 
 private enum ExtractionOutcome: Sendable {
@@ -82,6 +90,7 @@ private enum IndexingWorkers {
         noIndexCache: NoIndexDirectoryCache,
         rootDeviceID: dev_t?,
         deviceIDProvider: @escaping @Sendable (URL) -> dev_t?,
+        coveredPrefixes: [String] = [],
         concurrency: Int
     ) async throws -> [DirectoryListResult] {
         guard !directories.isEmpty else { return [] }
@@ -96,7 +105,8 @@ private enum IndexingWorkers {
                         relativePrefix: item.relative,
                         noIndexCache: noIndexCache,
                         rootDeviceID: rootDeviceID,
-                        deviceIDProvider: deviceIDProvider
+                        deviceIDProvider: deviceIDProvider,
+                        coveredPrefixes: coveredPrefixes
                     )
                     return DirectoryListResult(relative: item.relative, url: item.url, outcome: .success(entries))
                 } catch {
@@ -123,7 +133,8 @@ private enum IndexingWorkers {
                             relativePrefix: item.relative,
                             noIndexCache: noIndexCache,
                             rootDeviceID: rootDeviceID,
-                            deviceIDProvider: deviceIDProvider
+                            deviceIDProvider: deviceIDProvider,
+                            coveredPrefixes: coveredPrefixes
                         )
                         return (index, DirectoryListResult(relative: item.relative, url: item.url, outcome: .success(entries)))
                     } catch is CancellationError {
@@ -143,9 +154,54 @@ private enum IndexingWorkers {
         }
     }
 
+    static func verifyStampsBatch(
+        _ items: [(fileID: Int64, original: URL, recordedSize: Int64, recordedMtime: Double)],
+        concurrency: Int
+    ) async throws -> [Int64: StampVerifyOutcome] {
+        guard !items.isEmpty else { return [:] }
+        let limit = max(1, min(concurrency, items.count))
+        return try await withThrowingTaskGroup(of: (Int64, StampVerifyOutcome).self) { group in
+            var nextIndex = 0
+            func submitNext() {
+                guard nextIndex < items.count else { return }
+                let item = items[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    try Task.checkCancellation()
+                    do {
+                        let liveStamp = try FileStamp.read(item.original)
+                        let liveMtime = liveStamp.modified.timeIntervalSince1970
+                        if item.original.resolvingSymlinksInPath().path == item.original.standardizedFileURL.path,
+                           liveStamp.size == item.recordedSize,
+                           abs(liveMtime - item.recordedMtime) <= 0.000001 {
+                            return (item.fileID, .unchanged(liveStamp))
+                        }
+                        return (item.fileID, .changed)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        if LocalFiles.isNotFoundError(error) {
+                            return (item.fileID, .missing)
+                        }
+                        return (item.fileID, .changed)
+                    }
+                }
+            }
+            for _ in 0..<limit { submitNext() }
+            var outcomes: [Int64: StampVerifyOutcome] = [:]
+            outcomes.reserveCapacity(items.count)
+            while let (fileID, outcome) = try await group.next() {
+                outcomes[fileID] = outcome
+                submitNext()
+            }
+            return outcomes
+        }
+    }
+
     static func readBatch(
         _ jobs: [PendingExtractionJob],
         concurrency: Int,
+        datalessDetector: @escaping @Sendable (URL) -> Bool = { LocalFiles.isDataless($0) },
         fileReader: @escaping @Sendable (URL, URL) throws -> ReadForIndexingResult = LocalFiles.readForIndexing
     ) async throws -> [Int64: ReadOutcome] {
         guard !jobs.isEmpty else { return [:] }
@@ -162,18 +218,21 @@ private enum IndexingWorkers {
                         if job.canShortCircuitCache {
                             let liveStamp = try FileStamp.read(job.original)
                             let liveMtime = liveStamp.modified.timeIntervalSince1970
-                            let liveCtime = liveStamp.changed.timeIntervalSince1970
                             if job.original.resolvingSymlinksInPath().path == job.original.standardizedFileURL.path,
                                liveStamp.size == job.recordedSize,
-                               abs(liveMtime - job.recordedMtime) <= 0.000001,
-                               abs(liveCtime - job.recordedCtime) <= 0.000001 {
+                               abs(liveMtime - job.recordedMtime) <= 0.000001 {
                                 return (job.fileID, .cachedHit(liveStamp))
                             }
+                        }
+                        if datalessDetector(job.original) {
+                            return (job.fileID, .cloudEvicted(try? FileStamp.read(job.original)))
                         }
                         let result = try fileReader(job.original, job.root)
                         return (job.fileID, .read(result))
                     } catch is CancellationError {
                         throw CancellationError()
+                    } catch IndexingReadError.cloudEvicted {
+                        return (job.fileID, .cloudEvicted(try? FileStamp.read(job.original)))
                     } catch {
                         return (job.fileID, .failed(error))
                     }
@@ -192,7 +251,8 @@ private enum IndexingWorkers {
 
     static func extractBatch(
         _ items: [(key: ContentKey, job: PendingExtractionJob, read: ReadForIndexingResult)],
-        concurrency: Int
+        concurrency: Int,
+        datalessDetector: @escaping @Sendable (URL) -> Bool = { LocalFiles.isDataless($0) }
     ) async throws -> [ContentKey: ExtractionOutcome] {
         guard !items.isEmpty else { return [:] }
         let limit = max(1, min(concurrency, items.count))
@@ -205,7 +265,7 @@ private enum IndexingWorkers {
                 group.addTask {
                     try Task.checkCancellation()
                     do {
-                        let extractor = DocumentExtractor()
+                        let extractor = DocumentExtractor(ocrQuality: item.job.ocrQuality)
                         let result: ExtractionResult
                         let stamp: FileStamp
                         switch item.read.payload {
@@ -213,7 +273,7 @@ private enum IndexingWorkers {
                             result = try extractor.extract(data: data, fileName: item.job.original.lastPathComponent, performOCR: item.job.ocr)
                             stamp = item.read.stamp
                         case .streamed:
-                            let snapshot = try LocalFiles.snapshot(item.job.original, root: item.job.root)
+                            let snapshot = try LocalFiles.snapshot(item.job.original, root: item.job.root, isDataless: datalessDetector)
                             defer { try? FileManager.default.removeItem(at: snapshot.url.deletingLastPathComponent()) }
                             guard snapshot.hash == item.read.hash else {
                                 throw DatabaseError(message: "File changed while preparing extraction; it will be retried.")
@@ -221,10 +281,11 @@ private enum IndexingWorkers {
                             result = try extractor.extract(url: snapshot.url, performOCR: item.job.ocr)
                             stamp = snapshot.stamp
                         }
-                        guard stamp == (try FileStamp.read(item.job.original)) else {
+                        let after = try FileStamp.read(item.job.original)
+                        guard stamp.matchesContent(after) else {
                             throw DatabaseError(message: "File changed during extraction; the existing indexed version was retained.")
                         }
-                        return (item.key, .extracted(result, stamp))
+                        return (item.key, .extracted(result, after))
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
@@ -253,10 +314,14 @@ extension SearchEngine {
         guard row.int("paused") == 0 else { return false }
         guard let root = try probe(row) else { throw DatabaseError(message: "The source is offline or inaccessible. Its existing index has been retained.") }
         activeScans.insert(sourceID)
-        scanExclusions[sourceID] = decodeExclusions(row.string("exclusions"))
+        let initialExclusions = decodeExclusions(row.string("exclusions"))
+        scanExclusions[sourceID] = initialExclusions
+        scanExclusionMatchers[sourceID] = ExclusionMatcher(patterns: initialExclusions)
+        exclusionMatcherCompilations += 1
         defer {
             activeScans.remove(sourceID)
             scanExclusions.removeValue(forKey: sourceID)
+            scanExclusionMatchers.removeValue(forKey: sourceID)
             pendingScanScopes.removeValue(forKey: sourceID)
             priorityScanScopes.removeValue(forKey: sourceID)
         }
@@ -299,10 +364,14 @@ extension SearchEngine {
         guard row.int("paused") == 0 else { return false }
         guard let root = try probe(row) else { throw DatabaseError(message: "The source is offline or inaccessible. Its existing index has been retained.") }
         activeScans.insert(sourceID)
-        scanExclusions[sourceID] = decodeExclusions(row.string("exclusions"))
+        let initialExclusions = decodeExclusions(row.string("exclusions"))
+        scanExclusions[sourceID] = initialExclusions
+        scanExclusionMatchers[sourceID] = ExclusionMatcher(patterns: initialExclusions)
+        exclusionMatcherCompilations += 1
         defer {
             activeScans.remove(sourceID)
             scanExclusions.removeValue(forKey: sourceID)
+            scanExclusionMatchers.removeValue(forKey: sourceID)
             pendingScanScopes.removeValue(forKey: sourceID)
             priorityScanScopes.removeValue(forKey: sourceID)
         }
@@ -338,10 +407,14 @@ extension SearchEngine {
         guard row.int("paused") == 0 else { return false }
         guard let root = try probe(row) else { throw DatabaseError(message: "The source is offline or inaccessible. Its existing index has been retained.") }
         activeScans.insert(sourceID)
-        scanExclusions[sourceID] = decodeExclusions(row.string("exclusions"))
+        let initialExclusions = decodeExclusions(row.string("exclusions"))
+        scanExclusions[sourceID] = initialExclusions
+        scanExclusionMatchers[sourceID] = ExclusionMatcher(patterns: initialExclusions)
+        exclusionMatcherCompilations += 1
         defer {
             activeScans.remove(sourceID)
             scanExclusions.removeValue(forKey: sourceID)
+            scanExclusionMatchers.removeValue(forKey: sourceID)
         }
         let wasIncomplete = row.int("scan_incomplete") != 0
         let priorError = row.optionalString("last_error")
@@ -427,18 +500,22 @@ extension SearchEngine {
         let listConcurrency = min(6, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
         let deviceIDLookup = deviceIDProvider
         let rootDeviceID = deviceIDLookup(root)
+        let coveredPrefixes = try coveredChildSourcePrefixes(for: sourceID, root: root)
 
         try database.transaction {
             try database.execute("UPDATE sources SET availability='scanning',last_error=NULL WHERE id=?", [.text(sourceID)])
             if !continuing {
                 try database.execute("DELETE FROM scan_directories WHERE source_id=?", [.text(sourceID)])
-                for scope in scopes where !IgnoreRules.isSkippedSystemPath(scope) && !IgnoreRules.isSkippedBundlePath(scope) && !IgnoreRules.shouldIgnore(relativePath: scope) {
+                for scope in scopes where !IgnoreRules.isSkippedSystemPath(scope)
+                    && !IgnoreRules.isSkippedBundlePath(scope)
+                    && !IgnoreRules.shouldIgnore(relativePath: scope)
+                    && !LocalFiles.isCoveredByPrefixes(scope, prefixes: coveredPrefixes) {
                     try database.execute("INSERT INTO scan_directories(source_id,relative_path) VALUES(?,?)", [.text(sourceID), .text(scope)])
                 }
                 try database.execute("UPDATE sources SET scan_scopes=?,scan_generation=?,scan_incomplete=0 WHERE id=?", [scopes == [""] ? .null : .text("scoped"), .text(generation), .text(sourceID)])
             } else {
-                // Prune any skipped system, bundle, cross-mount, installable/cache, or excluded directories left behind in a resumed frontier.
-                let resumeMatcher = ExclusionMatcher(patterns: try cachedExclusions(sourceID))
+                // Prune any skipped system, bundle, cross-mount, child-source, installable/cache, or excluded directories left behind in a resumed frontier.
+                let resumeMatcher = try cachedExclusionMatcher(sourceID)
                 let pending = try database.rows("SELECT relative_path FROM scan_directories WHERE source_id=? AND done=0", [.text(sourceID)])
                 for pendingRow in pending {
                     let relative = pendingRow.string("relative_path")
@@ -450,6 +527,7 @@ extension SearchEngine {
                     }()
                     if IgnoreRules.isSkippedSystemPath(relative)
                         || IgnoreRules.isSkippedBundlePath(relative)
+                        || LocalFiles.isCoveredByPrefixes(relative, prefixes: coveredPrefixes)
                         || crossesMount
                         || resumeMatcher.matchesRelativePath(relative) {
                         try database.execute("DELETE FROM scan_directories WHERE source_id=? AND relative_path=?", [.text(sourceID), .text(relative)])
@@ -468,8 +546,7 @@ extension SearchEngine {
             let batchDirs = try nextScanDirectories(sourceID, limit: 16)
             guard !batchDirs.isEmpty else { break }
 
-            let exclusions = try cachedExclusions(sourceID)
-            let matcher = ExclusionMatcher(patterns: exclusions)
+            let matcher = try cachedExclusionMatcher(sourceID)
             var skippedDirs: [String] = []
             var dirItems: [(relative: String, url: URL)] = []
             dirItems.reserveCapacity(batchDirs.count)
@@ -478,6 +555,7 @@ extension SearchEngine {
                 if IgnoreRules.isSkippedSystemPath(relative)
                     || IgnoreRules.isSkippedSystemPath(url.path)
                     || IgnoreRules.isSkippedBundlePath(relative)
+                    || LocalFiles.isCoveredByPrefixes(relative, prefixes: coveredPrefixes)
                     || matcher.matchesRelativePath(relative) {
                     skippedDirs.append(relative)
                 } else {
@@ -492,14 +570,14 @@ extension SearchEngine {
                 noIndexCache: noIndexCache,
                 rootDeviceID: rootDeviceID,
                 deviceIDProvider: deviceIDLookup,
+                coveredPrefixes: coveredPrefixes,
                 concurrency: listConcurrency
             )
             try checkScan(sourceID)
 
             // Re-read exclusions and source config in case settings changed while off-actor listing ran.
             let sourceConfig = try source(sourceID)
-            let currentExclusions = try cachedExclusions(sourceID)
-            let currentMatcher = currentExclusions == exclusions ? matcher : ExclusionMatcher(patterns: currentExclusions)
+            let currentMatcher = try cachedExclusionMatcher(sourceID)
 
             var foldersToUpsert: [(relative: String, name: String)] = []
             var subdirsToQueue: [String] = []
@@ -518,7 +596,7 @@ extension SearchEngine {
                         completedDirs.append(item.relative)
                         continue
                     }
-                    if !currentMatcher.matchesRelativePath(item.relative) {
+                    if !currentMatcher.matchesRelativePath(item.relative) && !LocalFiles.isCoveredByPrefixes(item.relative, prefixes: coveredPrefixes) {
                         foldersToUpsert.append((item.relative, item.url.lastPathComponent))
                     }
                     for entry in entries {
@@ -527,6 +605,7 @@ extension SearchEngine {
                         guard !entry.isSymlink,
                               !IgnoreRules.isSkippedSystemPath(path),
                               !IgnoreRules.isSkippedSystemPath(entry.url.path),
+                              !LocalFiles.isCoveredByPrefixes(path, prefixes: coveredPrefixes),
                               !currentMatcher.matchesChild(name: name, relativePath: path) else { continue }
                         // Never index the app's own database, WAL or caches when its parent is selected.
                         if entry.url.path == indexRoot || entry.url.path.hasPrefix(indexRoot + "/") { continue }
@@ -685,6 +764,7 @@ extension SearchEngine {
         let imageExts = DocumentExtractor.imageExtensions.sorted()
         let imagePlaceholders = imageExts.map { _ in "?" }.joined(separator: ",")
         let imageArgs = imageExts.map(SQLValue.text)
+        let coveredPrefixes = try coveredChildSourcePrefixes(for: sourceID, root: root)
 
         for phase in ["text", "ocr"] {
             let isOCR = phase == "ocr"
@@ -726,10 +806,29 @@ extension SearchEngine {
 
             let phaseLabel = isOCR ? "Recognizing scanned text" : "Indexing documents"
             let batchSize = isOCR ? 10 : 25
-            let workerCount = isOCR ? min(3, max(2, processorCount / 4)) : min(6, max(4, processorCount / 2))
+            let workerCount = isOCR ? min(4, max(2, processorCount / 3)) : min(6, max(4, processorCount / 2))
             var phaseProcessed = 0
             var cursor: Int64 = 0
             var lastPath = ""
+
+            if isOCR && !verifyAll {
+                let fastAttached = try await attachCachedOCRJobs(
+                    sourceID: sourceID,
+                    root: root,
+                    generation: generation,
+                    sourceConfig: sourceConfig,
+                    ocrExtClause: ocrExtClause,
+                    ocrExtArgs: ocrExtArgs,
+                    coveredPrefixes: coveredPrefixes,
+                    concurrency: min(8, max(4, processorCount / 2)),
+                    phaseLabel: phaseLabel,
+                    phaseTotal: phaseTotal,
+                    progress: progress
+                )
+                phaseProcessed += fastAttached
+                totalProcessed += fastAttached
+            }
+
             while true {
                 try checkScan(sourceID)
                 let now = Date().timeIntervalSince1970
@@ -753,7 +852,7 @@ extension SearchEngine {
                 lastPath = currentPath
                 let effectiveTotal = max(phaseTotal, phaseProcessed + batch.count)
                 await progress(IndexProgress(sourceID: sourceID, phase: phaseLabel, discovered: effectiveTotal, processed: phaseProcessed, currentPath: currentPath, phaseTotal: effectiveTotal))
-                let batchProcessed = try await processBatch(batch, root: root, sourceID: sourceID, ocr: isOCR, verifyAll: verifyAll, concurrency: workerCount)
+                let batchProcessed = try await processBatch(batch, root: root, sourceID: sourceID, ocr: isOCR, verifyAll: verifyAll, coveredPrefixes: coveredPrefixes, concurrency: workerCount)
                 phaseProcessed += batchProcessed
                 totalProcessed += batchProcessed
                 await Task.yield()
@@ -766,6 +865,174 @@ extension SearchEngine {
         // Phase 3: Decoupled cross-file vector embedding pass with no artificial throttling.
         try await backfillVectors(sourceID: sourceID, progress: progress, discovered: discovered, processed: totalProcessed)
         return totalProcessed
+    }
+
+    /// DB-level fast-path for `phase = 'ocr'`: joins queued OCR jobs against already-cached
+    /// `(fingerprint, extractor)` rows in `contents`, verifies `(size, mtime)` via lightweight `lstat`
+    /// without reading file bytes, and bulk-attaches hits before entering Vision OCR batches.
+    private func attachCachedOCRJobs(
+        sourceID: String,
+        root: URL,
+        generation: String?,
+        sourceConfig: SourceRecord,
+        ocrExtClause: String,
+        ocrExtArgs: [SQLValue],
+        coveredPrefixes: [String],
+        concurrency: Int,
+        phaseLabel: String,
+        phaseTotal: Int,
+        progress: @escaping @Sendable (IndexProgress) async -> Void
+    ) async throws -> Int {
+        var totalAttached = 0
+        var cursor: Int64 = 0
+        let versionPrefix = DocumentExtractor.version + ":"
+        let extractorMatchClause: String
+        let extractorArgs: [SQLValue]
+        switch sourceConfig.ocrQuality {
+        case .accurate:
+            extractorMatchClause = "c.extractor = ? || lower(f.ext) || ':ocr:accurate'"
+            extractorArgs = [.text(versionPrefix)]
+        case .fast:
+            extractorMatchClause = "(c.extractor = ? || lower(f.ext) || ':ocr:accurate' OR c.extractor = ? || lower(f.ext) || ':ocr')"
+            extractorArgs = [.text(versionPrefix), .text(versionPrefix)]
+        }
+        let generationClause = generation == nil ? "" : " AND f.generation=?"
+
+        while true {
+            try checkScan(sourceID)
+            let now = Date().timeIntervalSince1970
+            var args: [SQLValue] = extractorArgs + [.text(sourceID), .real(now)]
+            if let generation { args.append(.text(generation)) }
+            args += ocrExtArgs
+            args += [.integer(cursor), .integer(500)]
+
+            let joined = try database.rows("""
+                SELECT f.id, f.relative_path, f.size, f.mtime, f.indexed_mtime,
+                       f.content_id AS old_content_id, f.fingerprint,
+                       c.id AS cached_content_id, c.status AS cached_status,
+                       c.detail AS cached_detail, c.extractor AS cached_extractor
+                FROM jobs j
+                JOIN files f ON f.id = j.file_id
+                JOIN contents c ON c.fingerprint = f.fingerprint AND \(extractorMatchClause)
+                WHERE f.source_id = ? AND j.phase = 'ocr' AND j.retry_at <= ?\(generationClause)\(ocrExtClause)
+                  AND f.fingerprint IS NOT NULL AND f.fingerprint <> ''
+                  AND f.id > ?
+                ORDER BY f.id, CASE WHEN c.extractor LIKE '%:accurate' THEN 0 ELSE 1 END
+                LIMIT ?
+                """, args)
+            guard !joined.isEmpty else { break }
+
+            // Deduplicate if both `:ocr:accurate` and `:ocr` exist for the same file (accurate ordered first).
+            var seenIDs = Set<Int64>()
+            var candidates: [SQLRow] = []
+            candidates.reserveCapacity(joined.count)
+            for row in joined {
+                let id = row.int("id")
+                if seenIDs.insert(id).inserted {
+                    candidates.append(row)
+                }
+            }
+            cursor = candidates.last!.int("id")
+
+            let matcher = try cachedExclusionMatcher(sourceID)
+            var excludedIDs: [Int64] = []
+            var coveredIDs: [Int64] = []
+            var toVerify: [(row: SQLRow, original: URL)] = []
+            toVerify.reserveCapacity(candidates.count)
+
+            for row in candidates {
+                let id = row.int("id")
+                let relative = row.string("relative_path")
+                if matcher.matchesRelativePath(relative) {
+                    excludedIDs.append(id)
+                    continue
+                }
+                if LocalFiles.isCoveredByPrefixes(relative, prefixes: coveredPrefixes) {
+                    coveredIDs.append(id)
+                    continue
+                }
+                let recordedMtime = row.double("mtime")
+                let recordedIndexedMtime = row.date("indexed_mtime")?.timeIntervalSince1970
+                let fingerprintFresh = recordedIndexedMtime.map { abs($0 - recordedMtime) <= 0.000001 } ?? true
+                guard fingerprintFresh else { continue }
+                toVerify.append((row: row, original: root.appendingPathComponent(relative)))
+            }
+
+            let stampOutcomes = try await IndexingWorkers.verifyStampsBatch(
+                toVerify.map { (fileID: $0.row.int("id"), original: $0.original, recordedSize: $0.row.int("size"), recordedMtime: $0.row.double("mtime")) },
+                concurrency: concurrency
+            )
+            try checkScan(sourceID)
+
+            let currentMatcher = try cachedExclusionMatcher(sourceID)
+            let commitNow = Date().timeIntervalSince1970
+            var hotUpdates: [HotFileStatusUpdate] = []
+            var batchAttached = 0
+
+            try database.transaction {
+                for id in excludedIDs {
+                    try database.execute("DELETE FROM files WHERE id=?", [.integer(id)])
+                }
+                for id in coveredIDs {
+                    try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(id)])
+                }
+                for entry in toVerify {
+                    let row = entry.row
+                    let fileID = row.int("id")
+                    let relative = row.string("relative_path")
+                    guard !currentMatcher.matchesRelativePath(relative),
+                          let outcome = stampOutcomes[fileID] else { continue }
+                    switch outcome {
+                    case .unchanged(let liveStamp):
+                        let contentID = row.int("cached_content_id")
+                        guard try !database.rows("SELECT id FROM contents WHERE id=?", [.integer(contentID)]).isEmpty else { continue }
+                        let status = row.string("cached_status")
+                        let detail = row.optionalString("cached_detail")
+                        let mtime = liveStamp.modified.timeIntervalSince1970
+                        let ctime = liveStamp.changed.timeIntervalSince1970
+                        try database.execute(
+                            "UPDATE files SET content_id=?,status=?,detail=?,indexed_at=?,indexed_mtime=?,mtime=?,ctime=?,size=? WHERE id=?",
+                            [.integer(contentID), .text(status), detail.map(SQLValue.text) ?? .null, .real(commitNow), .real(mtime), .real(mtime), .real(ctime), .integer(liveStamp.size), .integer(fileID)]
+                        )
+                        try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(fileID)])
+                        if let previousID = row.optionalInt("old_content_id").map(Int64.init), previousID != contentID {
+                            try database.execute("DELETE FROM contents WHERE id=? AND NOT EXISTS(SELECT 1 FROM files WHERE content_id=?)", [.integer(previousID), .integer(previousID)])
+                        }
+                        hotUpdates.append(HotFileStatusUpdate(
+                            fileID: fileID,
+                            status: ContentStatus(rawValue: status) ?? .indexed,
+                            detail: detail,
+                            indexedAt: commitNow,
+                            indexedMtime: mtime,
+                            mtime: mtime
+                        ))
+                        batchAttached += 1
+                    case .missing:
+                        let missingDetail = "File no longer exists at this location."
+                        try database.execute("UPDATE files SET status='failed',detail=? WHERE id=?", [.text(missingDetail), .integer(fileID)])
+                        try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(fileID)])
+                        hotUpdates.append(HotFileStatusUpdate(fileID: fileID, status: .failed, detail: missingDetail))
+                        batchAttached += 1
+                    case .changed:
+                        // Leave in `jobs` so the main Stage A->C pipeline re-reads and re-OCRs the modified file.
+                        break
+                    }
+                }
+            }
+
+            for id in excludedIDs { hotIndex.markFileDenied(id) }
+            if !hotUpdates.isEmpty {
+                hotIndex.updateFileStatuses(sourceID: sourceID, updates: hotUpdates, dataVersion: try? database.dataVersion())
+            }
+            if !excludedIDs.isEmpty || !coveredIDs.isEmpty || !hotUpdates.isEmpty {
+                hotIndex.refreshCounts(for: sourceID, from: database)
+            }
+            totalAttached += batchAttached + excludedIDs.count + coveredIDs.count
+            if batchAttached > 0, let lastPath = candidates.last?.string("relative_path") {
+                await progress(IndexProgress(sourceID: sourceID, phase: phaseLabel, discovered: max(phaseTotal, totalAttached), processed: totalAttached, currentPath: lastPath, phaseTotal: max(phaseTotal, totalAttached)))
+            }
+        }
+        return totalAttached
     }
 
     /// Move changed subtrees ahead of an active full scan, including folders it
@@ -781,6 +1048,56 @@ extension SearchEngine {
         let exclusions = try source(sourceID).exclusions
         scanExclusions[sourceID] = exclusions
         return exclusions
+    }
+
+    private func cachedExclusionMatcher(_ sourceID: String) throws -> ExclusionMatcher {
+        if let cached = scanExclusionMatchers[sourceID] { return cached }
+        let exclusions = try cachedExclusions(sourceID)
+        let compiled = ExclusionMatcher(patterns: exclusions)
+        scanExclusionMatchers[sourceID] = compiled
+        exclusionMatcherCompilations += 1
+        return compiled
+    }
+
+    /// Computes minimized root-relative prefixes for any other configured sources whose path
+    /// lies strictly inside `root`, so parent sources (such as `/`) skip subtrees already
+    /// owned by more-specific child sources (such as `Desktop`, `Documents`, `Downloads`).
+    func coveredChildSourcePrefixes(for sourceID: String, root: URL) throws -> [String] {
+        let rootPath = Self.canonicalCoveragePath(root.path)
+        let others = try database.rows("SELECT id, path FROM sources WHERE id <> ?", [.text(sourceID)])
+        var rawPrefixes: [String] = []
+        for other in others {
+            let childPath = Self.canonicalCoveragePath(other.string("path"))
+            guard childPath != rootPath else { continue }
+            let relative: String
+            if rootPath == "/" {
+                guard childPath.hasPrefix("/") else { continue }
+                relative = String(childPath.dropFirst())
+            } else {
+                guard childPath.hasPrefix(rootPath + "/") else { continue }
+                relative = String(childPath.dropFirst(rootPath.count + 1))
+            }
+            let trimmed = relative.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !trimmed.isEmpty {
+                rawPrefixes.append(trimmed)
+            }
+        }
+        return ChangeJournal.minimalScopes(rawPrefixes)
+    }
+
+    private static func canonicalCoveragePath(_ raw: String) -> String {
+        var path = URL(fileURLWithPath: raw).standardizedFileURL.path
+        if path.hasPrefix("/System/Volumes/Data/") {
+            path = String(path.dropFirst("/System/Volumes/Data".count))
+        }
+        if path == "/private/tmp" || path.hasPrefix("/private/tmp/")
+            || path == "/private/var" || path.hasPrefix("/private/var/") {
+            path = String(path.dropFirst("/private".count))
+        }
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
     }
 
     private func nextScanDirectories(_ sourceID: String, limit: Int) throws -> [String] {
@@ -829,9 +1146,47 @@ extension SearchEngine {
         let name = url.lastPathComponent
         let isImage = DocumentExtractor.isImageExtension(ext)
         let supported = !SearchPresentation.isDependencyPath(relative) && (DocumentExtractor.supportedExtensions.contains(ext) || ["readme", "license", "makefile", "dockerfile", "gemfile", ".gitignore"].contains(name.lowercased()))
-        let changed = existing == nil || existing!.size != stamp.size || abs(existing!.mtime - mtime) > 0.000001 || abs(existing!.ctime - ctime) > 0.000001
-        let needsRetry = ["failed", "denied", "queued"].contains(existing?.status ?? "") || (supported && existing?.status == "unsupported")
+        let sizeOrMtimeChanged = existing == nil || existing!.size != stamp.size || abs(existing!.mtime - mtime) > 0.000001
+        let changed = sizeOrMtimeChanged || abs(existing!.ctime - ctime) > 0.000001
+        let isCloudPlaceholder = existing?.detail == LocalFiles.cloudEvictedDetail
+        let needsRetry = ["denied", "queued"].contains(existing?.status ?? "")
+            || (supported && existing?.status == "unsupported" && !isCloudPlaceholder)
         let versionChanged = existing?.extractor.map { !$0.hasPrefix(DocumentExtractor.version + ":" + ext + ":") } ?? false
+        let failedNeedsRequeue = existing?.status == "failed" && (sizeOrMtimeChanged || versionChanged || verifyAll)
+        let shouldProcess = existing?.status == "failed"
+            ? failedNeedsRequeue
+            : (changed || verifyAll || needsRetry || versionChanged)
+
+        // Pre-Stage-A per-format size cap: keep oversized files metadata/filename-searchable without queueing or streaming.
+        if supported && stamp.size > DocumentExtractor.maximumBytes(forExtension: ext) {
+            let limitDetail = DocumentExtractor.sizeLimitDetail(forExtension: ext)
+            if let existing, !sizeOrMtimeChanged && !verifyAll && !versionChanged && existing.status == "failed" && existing.detail == limitDetail {
+                try database.execute("UPDATE files SET generation=?,is_document=?,ctime=? WHERE id=?", [.text(generation), .integer(isDocument ? 1 : 0), .real(ctime), .integer(existing.id)])
+                try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(existing.id)])
+                return existing.id
+            }
+            try database.execute("""
+                INSERT INTO files(source_id,relative_path,name,ext,is_document,size,mtime,ctime,generation,status,detail,indexed_mtime) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(source_id,relative_path) DO UPDATE SET
+                    is_document=excluded.is_document,
+                    size=excluded.size,
+                    mtime=excluded.mtime,
+                    ctime=excluded.ctime,
+                    generation=excluded.generation,
+                    status='failed',
+                    detail=excluded.detail,
+                    indexed_mtime=excluded.indexed_mtime,
+                    content_id=NULL,
+                    fingerprint=NULL
+                """, [
+                    .text(sourceID), .text(relative), .text(name), .text(ext), .integer(isDocument ? 1 : 0),
+                    .integer(stamp.size), .real(mtime), .real(ctime), .text(generation), .text("failed"),
+                    .text(limitDetail), .real(mtime)
+                ])
+            let fileID = existing?.id ?? database.lastID
+            try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(fileID)])
+            return fileID
+        }
 
         if isImage && !sourceConfig.imageOCREnabled {
             if let existing, !changed && !verifyAll && !versionChanged && existing.status != "queued" {
@@ -862,9 +1217,9 @@ extension SearchEngine {
             return fileID
         }
 
-        if let existing, !changed && !verifyAll && !needsRetry && !versionChanged {
-            // Fast path: unchanged file only updates its generation stamp without firing FTS triggers.
-            try database.execute("UPDATE files SET generation=?,is_document=? WHERE id=?", [.text(generation), .integer(isDocument ? 1 : 0), .integer(existing.id)])
+        if let existing, !shouldProcess {
+            // Fast path: unchanged (or permanently failed with unchanged size/mtime) file only updates its generation stamp without firing FTS triggers.
+            try database.execute("UPDATE files SET generation=?,is_document=?,ctime=? WHERE id=?", [.text(generation), .integer(isDocument ? 1 : 0), .real(ctime), .integer(existing.id)])
             if existing.status == "needsOCR" && sourceConfig.allowsOCR(forExtension: ext) {
                 try database.execute("INSERT OR IGNORE INTO jobs(file_id,phase) VALUES(?,'ocr')", [.integer(existing.id)])
             }
@@ -882,15 +1237,16 @@ extension SearchEngine {
                 initialDetail.map(SQLValue.text) ?? .null
             ])
         let fileID = existing?.id ?? database.lastID
-        if supported && (changed || verifyAll || needsRetry || versionChanged) {
-            if changed {
+        if supported && shouldProcess {
+            let contentChanged = existing?.status == "failed" ? sizeOrMtimeChanged : changed
+            if contentChanged {
                 try database.execute("UPDATE files SET status='queued',detail=NULL,fingerprint=NULL WHERE id=?", [.integer(fileID)])
-            } else if verifyAll || existing?.status == "unsupported" {
+            } else if verifyAll || existing?.status == "unsupported" || existing?.status == "failed" {
                 try database.execute("UPDATE files SET status='queued',detail=NULL WHERE id=?", [.integer(fileID)])
             }
             try database.execute(
                 "INSERT INTO jobs(file_id,phase) VALUES(?,'text') ON CONFLICT(file_id) DO UPDATE SET phase=CASE WHEN ?=1 THEN 'text' ELSE jobs.phase END,retry_at=CASE WHEN ?=1 THEN 0 ELSE jobs.retry_at END",
-                [.integer(fileID), .integer(changed || verifyAll ? 1 : 0), .integer(changed || verifyAll ? 1 : 0)]
+                [.integer(fileID), .integer(contentChanged || verifyAll || failedNeedsRequeue ? 1 : 0), .integer(contentChanged || verifyAll || failedNeedsRequeue ? 1 : 0)]
             )
         } else if existing?.status == "needsOCR" && sourceConfig.allowsOCR(forExtension: ext) {
             try database.execute("INSERT OR IGNORE INTO jobs(file_id,phase) VALUES(?,'ocr')", [.integer(fileID)])
@@ -899,21 +1255,46 @@ extension SearchEngine {
         return fileID
     }
 
-    private func processBatch(_ rows: [SQLRow], root: URL, sourceID: String, ocr: Bool, verifyAll: Bool = false, concurrency: Int) async throws -> Int {
-        let initialExclusions = try cachedExclusions(sourceID)
+    private func lookupCachedContent(fingerprint: String, ext: String, ocr: Bool, quality: OCRQuality) throws -> SQLRow? {
+        if ocr {
+            for candidate in DocumentExtractor.acceptableOCRExtractorIDs(extension: ext, quality: quality) {
+                if let row = try database.rows(
+                    "SELECT id,status,detail FROM contents WHERE fingerprint=? AND extractor=?",
+                    [.text(fingerprint), .text(candidate)]
+                ).first {
+                    return row
+                }
+            }
+            return nil
+        }
+        let extractor = DocumentExtractor.extractorID(extension: ext, ocr: false)
+        return try database.rows(
+            "SELECT id,status,detail FROM contents WHERE fingerprint=? AND extractor=?",
+            [.text(fingerprint), .text(extractor)]
+        ).first
+    }
+
+    private func processBatch(_ rows: [SQLRow], root: URL, sourceID: String, ocr: Bool, verifyAll: Bool = false, coveredPrefixes: [String] = [], concurrency: Int) async throws -> Int {
+        let initialMatcher = try cachedExclusionMatcher(sourceID)
         let sourceConfig = try source(sourceID)
         var jobs: [PendingExtractionJob] = []
         jobs.reserveCapacity(rows.count)
         var excludedIDs: [Int64] = []
+        var coveredIDs: [Int64] = []
         var disabledImageIDs: [Int64] = []
         var tinyImageIDs: [Int64] = []
+        var oversizedItems: [(id: Int64, detail: String, mtime: Double)] = []
         var preCachedByFileID: [Int64: PreCachedContent] = [:]
 
         for row in rows {
             let fileID = row.int("id")
             let relative = row.string("relative_path")
-            if LocalFiles.excluded(relative, patterns: initialExclusions) {
+            if initialMatcher.matchesRelativePath(relative) {
                 excludedIDs.append(fileID)
+                continue
+            }
+            if LocalFiles.isCoveredByPrefixes(relative, prefixes: coveredPrefixes) {
+                coveredIDs.append(fileID)
                 continue
             }
             let original = root.appendingPathComponent(relative)
@@ -931,18 +1312,20 @@ extension SearchEngine {
                 tinyImageIDs.append(fileID)
                 continue
             }
+            // Enforce per-format size caps before Stage A so oversized files are never opened or streamed.
+            if !verifyAll && recordedSize > DocumentExtractor.maximumBytes(forExtension: ext) {
+                oversizedItems.append((id: fileID, detail: DocumentExtractor.sizeLimitDetail(forExtension: ext), mtime: recordedMtime))
+                continue
+            }
 
             let family = DocumentExtractor.version + ":" + ext + ":"
-            let extractor = family + (ocr ? "ocr" : "text")
+            let extractor = DocumentExtractor.extractorID(extension: ext, ocr: ocr, quality: sourceConfig.ocrQuality)
             let oldFingerprint = row.optionalString("fingerprint")
             var canShortCircuit = false
             if !verifyAll, let fp = oldFingerprint, !fp.isEmpty {
                 let fingerprintFresh = recordedIndexedMtime.map { abs($0 - recordedMtime) <= 0.000001 } ?? true
                 if fingerprintFresh,
-                   let cached = try database.rows(
-                    "SELECT id,status,detail FROM contents WHERE fingerprint=? AND extractor=?",
-                    [.text(fp), .text(extractor)]
-                   ).first {
+                   let cached = try lookupCachedContent(fingerprint: fp, ext: ext, ocr: ocr, quality: sourceConfig.ocrQuality) {
                     preCachedByFileID[fileID] = PreCachedContent(
                         contentID: cached.int("id"),
                         status: cached.string("status"),
@@ -967,15 +1350,19 @@ extension SearchEngine {
                 extractionFamily: family,
                 extractor: extractor,
                 ocr: ocr,
+                ocrQuality: sourceConfig.ocrQuality,
                 root: root,
                 canShortCircuitCache: canShortCircuit
             ))
         }
-        if !excludedIDs.isEmpty || !disabledImageIDs.isEmpty || !tinyImageIDs.isEmpty {
+        if !excludedIDs.isEmpty || !coveredIDs.isEmpty || !disabledImageIDs.isEmpty || !tinyImageIDs.isEmpty || !oversizedItems.isEmpty {
             var immediateHotUpdates: [HotFileStatusUpdate] = []
             try database.transaction {
                 for id in excludedIDs {
                     try database.execute("DELETE FROM files WHERE id=?", [.integer(id)])
+                }
+                for id in coveredIDs {
+                    try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(id)])
                 }
                 for id in disabledImageIDs {
                     let detail = "Enable Image OCR in source settings to recognize text in this image."
@@ -989,6 +1376,11 @@ extension SearchEngine {
                     try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(id)])
                     immediateHotUpdates.append(HotFileStatusUpdate(fileID: id, status: .indexed, detail: detail))
                 }
+                for item in oversizedItems {
+                    try database.execute("UPDATE files SET status='failed',detail=?,indexed_mtime=? WHERE id=?", [.text(item.detail), .real(item.mtime), .integer(item.id)])
+                    try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(item.id)])
+                    immediateHotUpdates.append(HotFileStatusUpdate(fileID: item.id, status: .failed, detail: item.detail, indexedMtime: item.mtime))
+                }
             }
             for id in excludedIDs { hotIndex.markFileDenied(id) }
             if !immediateHotUpdates.isEmpty {
@@ -998,14 +1390,20 @@ extension SearchEngine {
         }
         guard !jobs.isEmpty else { return rows.count }
 
-        // Stage A: Stream and SHA-256 hash files in parallel outside the actor (short-circuiting cached contents via lstat).
-        let readOutcomes = try await IndexingWorkers.readBatch(jobs, concurrency: concurrency, fileReader: fileReader)
+        // Stage A: Stream and SHA-256 hash files in parallel outside the actor (short-circuiting cached contents and SF_DATALESS via lstat).
+        let readOutcomes = try await IndexingWorkers.readBatch(
+            jobs,
+            concurrency: concurrency,
+            datalessDetector: datalessDetector,
+            fileReader: fileReader
+        )
         try checkScan(sourceID)
 
         // Stage B: Resolve fingerprint cache hits on the actor before extracting or creating any temp files.
         enum PlannedAction {
             case unchanged(status: String, detail: String?, stamp: FileStamp)
             case cached(contentID: Int64, status: String, detail: String?, hash: String, stamp: FileStamp)
+            case cloudEvicted(FileStamp?)
             case extract(key: ContentKey, read: ReadForIndexingResult)
             case failed(Error)
         }
@@ -1020,6 +1418,16 @@ extension SearchEngine {
             switch outcome {
             case .failed(let error):
                 actions[job.fileID] = .failed(error)
+            case .cloudEvicted(let stamp):
+                // Preserve existing indexed content if the file was previously indexed before iCloud evicted it.
+                if let stamp, let oldContentID = job.oldContentID,
+                   stamp.size == job.recordedSize,
+                   abs(stamp.modified.timeIntervalSince1970 - job.recordedMtime) <= 0.000001,
+                   let old = try database.rows("SELECT status,detail FROM contents WHERE id=?", [.integer(oldContentID)]).first {
+                    actions[job.fileID] = .unchanged(status: old.string("status"), detail: old.optionalString("detail"), stamp: stamp)
+                } else {
+                    actions[job.fileID] = .cloudEvicted(stamp)
+                }
             case .cachedHit(let stamp):
                 if let cached = preCachedByFileID[job.fileID] {
                     actions[job.fileID] = .cached(
@@ -1038,7 +1446,7 @@ extension SearchEngine {
                     actions[job.fileID] = .unchanged(status: old.string("status"), detail: old.optionalString("detail"), stamp: readResult.stamp)
                     continue
                 }
-                if let cached = try database.rows("SELECT id,status,detail FROM contents WHERE fingerprint=? AND extractor=?", [.text(readResult.hash), .text(job.extractor)]).first {
+                if let cached = try lookupCachedContent(fingerprint: readResult.hash, ext: job.ext, ocr: ocr, quality: job.ocrQuality) {
                     actions[job.fileID] = .cached(
                         contentID: cached.int("id"),
                         status: cached.string("status"),
@@ -1057,11 +1465,15 @@ extension SearchEngine {
         }
 
         // Stage C: Extract uncached unique documents in parallel off the actor.
-        let extractionOutcomes = try await IndexingWorkers.extractBatch(uniqueToExtract, concurrency: concurrency)
+        let extractionOutcomes = try await IndexingWorkers.extractBatch(
+            uniqueToExtract,
+            concurrency: concurrency,
+            datalessDetector: datalessDetector
+        )
         try checkScan(sourceID)
 
         // Stage D: Commit the entire batch in a single SQLite transaction.
-        let currentExclusions = try cachedExclusions(sourceID)
+        let currentMatcher = try cachedExclusionMatcher(sourceID)
         let currentSourceConfig = try source(sourceID)
         var permissionDeniedIDs: [Int64] = []
         var hotUpdates: [HotFileStatusUpdate] = []
@@ -1072,7 +1484,8 @@ extension SearchEngine {
             for job in jobs {
                 guard let action = actions[job.fileID] else { continue }
                 // Source settings may change while extraction runs; never resurrect excluded or removed content.
-                guard !LocalFiles.excluded(job.relativePath, patterns: currentExclusions),
+                guard !currentMatcher.matchesRelativePath(job.relativePath),
+                      !LocalFiles.isCoveredByPrefixes(job.relativePath, prefixes: coveredPrefixes),
                       try !database.rows("SELECT id FROM files WHERE id=?", [.integer(job.fileID)]).isEmpty else {
                     continue
                 }
@@ -1080,6 +1493,20 @@ extension SearchEngine {
                 func recordFailure(_ error: Error) throws {
                     if LocalFiles.permissionError(error) {
                         permissionDeniedIDs.append(job.fileID)
+                    } else if LocalFiles.isNotFoundError(error) {
+                        let missingDetail = "File no longer exists at this location."
+                        try database.execute("UPDATE files SET status='failed',detail=? WHERE id=?", [.text(missingDetail), .integer(job.fileID)])
+                        try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(job.fileID)])
+                        hotUpdates.append(HotFileStatusUpdate(fileID: job.fileID, status: .failed, detail: missingDetail))
+                    } else if case IndexingReadError.exceedsSizeLimit(let detail) = error {
+                        try database.execute("UPDATE files SET status='failed',detail=?,indexed_mtime=? WHERE id=?", [.text(detail), .real(job.recordedMtime), .integer(job.fileID)])
+                        try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(job.fileID)])
+                        hotUpdates.append(HotFileStatusUpdate(fileID: job.fileID, status: .failed, detail: detail, indexedMtime: job.recordedMtime))
+                    } else if case IndexingReadError.cloudEvicted = error {
+                        let detail = LocalFiles.cloudEvictedDetail
+                        try database.execute("UPDATE files SET status='unsupported',detail=?,indexed_mtime=? WHERE id=?", [.text(detail), .real(job.recordedMtime), .integer(job.fileID)])
+                        try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(job.fileID)])
+                        hotUpdates.append(HotFileStatusUpdate(fileID: job.fileID, status: .unsupported, detail: detail, indexedMtime: job.recordedMtime))
                     } else {
                         let delay = min(86400.0, 30 * pow(2, Double(min(12, job.attempts))))
                         try database.execute("UPDATE files SET status='failed',detail=? WHERE id=?", [.text(error.localizedDescription), .integer(job.fileID)])
@@ -1091,6 +1518,24 @@ extension SearchEngine {
                 switch action {
                 case .failed(let error):
                     try recordFailure(error)
+
+                case .cloudEvicted(let stamp):
+                    let detail = LocalFiles.cloudEvictedDetail
+                    let mtime = stamp?.modified.timeIntervalSince1970 ?? job.recordedMtime
+                    let ctime = stamp?.changed.timeIntervalSince1970 ?? job.recordedCtime
+                    let size = stamp?.size ?? job.recordedSize
+                    try database.execute(
+                        "UPDATE files SET status='unsupported',detail=?,indexed_mtime=?,mtime=?,ctime=?,size=? WHERE id=?",
+                        [.text(detail), .real(mtime), .real(mtime), .real(ctime), .integer(size), .integer(job.fileID)]
+                    )
+                    try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(job.fileID)])
+                    hotUpdates.append(HotFileStatusUpdate(
+                        fileID: job.fileID,
+                        status: .unsupported,
+                        detail: detail,
+                        indexedMtime: mtime,
+                        mtime: mtime
+                    ))
 
                 case .unchanged(let status, let detail, let stamp):
                     let mtime = stamp.modified.timeIntervalSince1970
@@ -1146,7 +1591,7 @@ extension SearchEngine {
                     switch extracted {
                     case .failed(let error):
                         try recordFailure(error)
-                    case .extracted(let result, let stamp):
+                    case .extracted(let result, _):
                         if result.status == .failed || result.status == .locked {
                             try database.execute("UPDATE files SET status=?,detail=? WHERE id=?", [.text(result.status.rawValue), result.detail.map(SQLValue.text) ?? .null, .integer(job.fileID)])
                             try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(job.fileID)])
@@ -1166,11 +1611,12 @@ extension SearchEngine {
                                 )
                             }
                         }
-                        let mtime = stamp.modified.timeIntervalSince1970
-                        let ctime = stamp.changed.timeIntervalSince1970
+                        let fileStamp = readResult.stamp
+                        let mtime = fileStamp.modified.timeIntervalSince1970
+                        let ctime = fileStamp.changed.timeIntervalSince1970
                         try database.execute(
                             "UPDATE files SET content_id=?,fingerprint=?,status=?,detail=?,indexed_at=?,indexed_mtime=?,mtime=?,ctime=?,size=? WHERE id=?",
-                            [.integer(contentID), .text(readResult.hash), .text(result.status.rawValue), result.detail.map(SQLValue.text) ?? .null, .real(now), .real(mtime), .real(mtime), .real(ctime), .integer(stamp.size), .integer(job.fileID)]
+                            [.integer(contentID), .text(readResult.hash), .text(result.status.rawValue), result.detail.map(SQLValue.text) ?? .null, .real(now), .real(mtime), .real(mtime), .real(ctime), .integer(fileStamp.size), .integer(job.fileID)]
                         )
                         if result.status == .needsOCR && !ocr && currentSourceConfig.allowsOCR(forExtension: job.ext) {
                             try database.execute("UPDATE jobs SET phase='ocr',attempts=0,retry_at=0 WHERE file_id=?", [.integer(job.fileID)])
