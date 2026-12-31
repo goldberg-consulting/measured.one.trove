@@ -726,6 +726,62 @@ final class ExtractionTests: XCTestCase {
         }
     }
 
+    func test_sourceCode_when_chunkedAcrossPassages_expects_leadingIndentationPreserved() throws {
+        try withDirectory { directory in
+            var lines = ["def compute_metrics(records):"]
+            for idx in 1...25 {
+                lines.append("    value_\(idx) = records[\(idx)] * 2  # compute weighted item \(idx)")
+            }
+            lines.append("\treturn sum([value_1, value_25])")
+            let url = try write(lines.joined(separator: "\n") + "\n", name: "metrics.py", in: directory)
+            let result = try DocumentExtractor().extract(url: url, performOCR: false)
+            XCTAssertEqual(result.status, .indexed)
+            XCTAssertGreaterThanOrEqual(result.passages.count, 2)
+            // Chunk 2 starts mid-function on an indented line; leading 4 spaces must not be stripped.
+            XCTAssertTrue(
+                result.passages[1].text.hasPrefix("    value_"),
+                "Expected second passage to preserve 4-space indentation, got: \(result.passages[1].text.prefix(40))"
+            )
+            XCTAssertTrue(result.passages.last?.text.contains("\treturn sum") == true)
+        }
+    }
+
+    func test_markdown_when_fencedCodeContainsHashComments_expects_fenceNotSplitAsHeading() throws {
+        try withDirectory { directory in
+            let md = """
+            # Analysis
+
+            ```python
+            # Compute baseline mean
+            def mean(xs):
+                return sum(xs) / len(xs)
+            ```
+            """
+            let url = try write(md, name: "notes.mdx", in: directory)
+            let result = try DocumentExtractor().extract(url: url, performOCR: false)
+            XCTAssertEqual(result.status, .indexed)
+            XCTAssertEqual(result.passages.count, 1, "Hash comments inside fenced code blocks must not split passages as headings")
+            XCTAssertTrue(result.passages[0].text.contains("# Compute baseline mean"))
+        }
+    }
+
+    func test_rScript_isSupportedAndPreservesIndentationAndLineNumbers() throws {
+        try withDirectory { directory in
+            let rSource = """
+            # Fit baseline regression
+            fit_model <- function(df) {
+                lm(y ~ x, data = df)
+            }
+            """
+            let url = try write(rSource, name: "model.R", in: directory)
+            let result = try DocumentExtractor().extract(url: url, performOCR: false)
+            XCTAssertEqual(result.status, .indexed)
+            XCTAssertEqual(result.passages.count, 1)
+            XCTAssertEqual(result.passages[0].line, 1)
+            XCTAssertTrue(result.passages[0].text.contains("    lm(y ~ x, data = df)"))
+        }
+    }
+
     private func withDirectory(_ body: (URL) throws -> Void) throws {
         let directory = temporaryDirectory
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

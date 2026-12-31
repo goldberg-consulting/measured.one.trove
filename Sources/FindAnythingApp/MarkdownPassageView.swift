@@ -70,6 +70,11 @@ enum MarkdownBlock: Equatable, Sendable {
     case table(headers: [String], alignments: [MarkdownTableAlignment], rows: [[String]])
 }
 
+struct AttributedMarkdownBlock: Equatable, Sendable {
+    let block: MarkdownBlock
+    let lineRange: Range<Int>
+}
+
 enum MarkdownReaderSupport {
     static let supportedExtensions: Set<String> = [
         "md", "markdown", "mdown", "mkd", "mdx"
@@ -97,6 +102,10 @@ enum MarkdownReaderSupport {
 
     static func parseBlocks(_ markdown: String) -> [MarkdownBlock] {
         MarkdownBlockParser.parse(markdown)
+    }
+
+    static func parseAttributedBlocks(_ markdown: String) -> [AttributedMarkdownBlock] {
+        MarkdownBlockParser.parseWithLineRanges(markdown)
     }
 
     /// Renders inline Markdown (bold, italic, strikethrough, inline code, links) using Foundation's
@@ -165,15 +174,19 @@ enum MarkdownBlockParser {
     private static let maxBlockquoteDepth = 8
 
     static func parse(_ markdown: String) -> [MarkdownBlock] {
+        parseWithLineRanges(markdown).map(\.block)
+    }
+
+    static func parseWithLineRanges(_ markdown: String) -> [AttributedMarkdownBlock] {
         let normalized = markdown
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         let lines = normalized.components(separatedBy: "\n")
-        return parse(lines: lines, depth: 0)
+        return parseAttributed(lines: lines, depth: 0)
     }
 
-    private static func parse(lines: [String], depth: Int) -> [MarkdownBlock] {
-        var blocks: [MarkdownBlock] = []
+    private static func parseAttributed(lines: [String], depth: Int) -> [AttributedMarkdownBlock] {
+        var blocks: [AttributedMarkdownBlock] = []
         var index = 0
         let count = lines.count
 
@@ -184,6 +197,8 @@ enum MarkdownBlockParser {
                 index += 1
                 continue
             }
+
+            let blockStart = index
 
             if let fence = parseFenceOpen(line) {
                 index += 1
@@ -196,19 +211,28 @@ enum MarkdownBlockParser {
                     codeLines.append(lines[index])
                     index += 1
                 }
-                blocks.append(.codeBlock(language: fence.language, code: codeLines.joined(separator: "\n")))
+                blocks.append(AttributedMarkdownBlock(
+                    block: .codeBlock(language: fence.language, code: codeLines.joined(separator: "\n")),
+                    lineRange: blockStart..<index
+                ))
                 continue
             }
 
             if let heading = parseHeading(line) {
-                blocks.append(.heading(level: heading.level, text: heading.text))
                 index += 1
+                blocks.append(AttributedMarkdownBlock(
+                    block: .heading(level: heading.level, text: heading.text),
+                    lineRange: blockStart..<index
+                ))
                 continue
             }
 
             if isHorizontalRule(line) {
-                blocks.append(.horizontalRule)
                 index += 1
+                blocks.append(AttributedMarkdownBlock(
+                    block: .horizontalRule,
+                    lineRange: blockStart..<index
+                ))
                 continue
             }
 
@@ -225,7 +249,10 @@ enum MarkdownBlockParser {
                     rows.append(cells)
                     index += 1
                 }
-                blocks.append(.table(headers: tableStart.headers, alignments: tableStart.alignments, rows: rows))
+                blocks.append(AttributedMarkdownBlock(
+                    block: .table(headers: tableStart.headers, alignments: tableStart.alignments, rows: rows),
+                    lineRange: blockStart..<index
+                ))
                 continue
             }
 
@@ -237,13 +264,16 @@ enum MarkdownBlockParser {
                 }
                 let innerBlocks: [MarkdownBlock]
                 if depth < maxBlockquoteDepth {
-                    innerBlocks = parse(lines: quoteLines, depth: depth + 1)
+                    innerBlocks = parseAttributed(lines: quoteLines, depth: depth + 1).map(\.block)
                 } else {
                     let fallback = quoteLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
                     innerBlocks = fallback.isEmpty ? [] : [.paragraph(text: fallback)]
                 }
                 if !innerBlocks.isEmpty {
-                    blocks.append(.blockquote(blocks: innerBlocks))
+                    blocks.append(AttributedMarkdownBlock(
+                        block: .blockquote(blocks: innerBlocks),
+                        lineRange: blockStart..<index
+                    ))
                 }
                 continue
             }
@@ -271,7 +301,10 @@ enum MarkdownBlockParser {
                         break
                     }
                 }
-                blocks.append(.unorderedList(items: items))
+                blocks.append(AttributedMarkdownBlock(
+                    block: .unorderedList(items: items),
+                    lineRange: blockStart..<index
+                ))
                 continue
             }
 
@@ -298,7 +331,10 @@ enum MarkdownBlockParser {
                         break
                     }
                 }
-                blocks.append(.orderedList(items: items))
+                blocks.append(AttributedMarkdownBlock(
+                    block: .orderedList(items: items),
+                    lineRange: blockStart..<index
+                ))
                 continue
             }
 
@@ -314,7 +350,10 @@ enum MarkdownBlockParser {
             }
             let paragraphText = paragraphLines.joined(separator: "\n")
             if !paragraphText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                blocks.append(.paragraph(text: paragraphText))
+                blocks.append(AttributedMarkdownBlock(
+                    block: .paragraph(text: paragraphText),
+                    lineRange: blockStart..<index
+                ))
             }
         }
 
@@ -581,6 +620,184 @@ enum MarkdownBlockParser {
 
 // MARK: - SwiftUI Views
 
+struct MarkdownDocumentView: View {
+    let groups: [StitchedMarkdownGroup]
+    let highlightQuery: String
+    let selectedPassageID: Int64?
+    let hasActiveMatchHighlight: Bool
+    let onSelectPassage: (Int64) -> Void
+    let onCopyGroup: (StitchedMarkdownGroup) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(groups) { group in
+                if let omitted = group.omittedLinesBefore {
+                    OmittedContextDivider(omittedLines: omitted)
+                }
+
+                MarkdownDocumentGroupSurface(
+                    group: group,
+                    highlightQuery: highlightQuery,
+                    selectedPassageID: selectedPassageID,
+                    hasActiveMatchHighlight: hasActiveMatchHighlight,
+                    onSelectPassage: onSelectPassage,
+                    onCopy: { onCopyGroup(group) }
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct MarkdownDocumentGroupSurface: View {
+    let group: StitchedMarkdownGroup
+    let highlightQuery: String
+    let selectedPassageID: Int64?
+    let hasActiveMatchHighlight: Bool
+    let onSelectPassage: (Int64) -> Void
+    let onCopy: () -> Void
+
+    @State private var copyHovered = false
+
+    private var attributedBlocks: [AttributedMarkdownBlock] {
+        MarkdownReaderSupport.parseAttributedBlocks(group.stitchedText)
+    }
+
+    private func anchorPassageIDs(for blocks: [AttributedMarkdownBlock]) -> [Int: [Int64]] {
+        var seen = Set<Int64>()
+        var anchors: [Int: [Int64]] = [:]
+        for (index, item) in blocks.enumerated() {
+            let lower = max(0, item.lineRange.lowerBound)
+            let upper = min(group.lineOwners.count, item.lineRange.upperBound)
+            guard lower < upper else { continue }
+            for lineIndex in lower..<upper {
+                if let owner = group.lineOwners[lineIndex], seen.insert(owner).inserted {
+                    anchors[index, default: []].append(owner)
+                }
+            }
+        }
+        return anchors
+    }
+
+    var body: some View {
+        let blocks = attributedBlocks
+        let anchors = anchorPassageIDs(for: blocks)
+
+        VStack(alignment: .leading, spacing: 0) {
+            if group.lineRangeLabel != nil || !group.passages.isEmpty {
+                HStack(spacing: 8) {
+                    if let rangeLabel = group.lineRangeLabel {
+                        Text(rangeLabel)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    Button(action: onCopy) {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 11))
+                            .foregroundStyle(copyHovered ? Palette.accent : .secondary)
+                            .padding(3.5)
+                            .background(
+                                Color.primary.opacity(copyHovered ? 0.07 : 0),
+                                in: RoundedRectangle(cornerRadius: 4.5)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { copyHovered = $0 }
+                    .accessibilityLabel("Copy passage with source citation")
+                    .help("Copy active passage with citation")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.primary.opacity(0.025))
+
+                Divider()
+                    .opacity(0.55)
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(Array(blocks.enumerated()), id: \.offset) { index, item in
+                    let isMatched = hasActiveMatchHighlight
+                        && group.intersects(passageID: selectedPassageID, blockLineRange: item.lineRange)
+                    let ownerID = group.ownerPassageID(forBlockLineRange: item.lineRange)
+                    let rowAnchors = anchors[index] ?? []
+
+                    blockRow(
+                        item: item,
+                        isFirst: index == 0,
+                        isMatched: isMatched,
+                        ownerID: ownerID,
+                        anchorIDs: rowAnchors
+                    )
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(Palette.canvas.opacity(0.68), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Palette.line.opacity(0.75), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder
+    private func blockRow(
+        item: AttributedMarkdownBlock,
+        isFirst: Bool,
+        isMatched: Bool,
+        ownerID: Int64?,
+        anchorIDs: [Int64]
+    ) -> some View {
+        let base = MarkdownBlockView(
+            block: item.block,
+            highlightQuery: highlightQuery,
+            isFirst: isFirst,
+            documentFlow: true
+        )
+        .padding(.vertical, isMatched ? 3 : 0)
+        .padding(.leading, isMatched ? 10 : 0)
+        .padding(.trailing, isMatched ? 6 : 0)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(alignment: .topLeading) {
+            ZStack(alignment: .topLeading) {
+                if isMatched {
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Palette.accent.opacity(0.055))
+                }
+                ForEach(Array(anchorIDs.dropFirst()), id: \.self) { extraID in
+                    Color.clear
+                        .frame(width: 0, height: 0)
+                        .id(extraID)
+                }
+            }
+        }
+        .overlay(alignment: .leading) {
+            if isMatched {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(Palette.accent.opacity(0.72))
+                    .frame(width: 2.5)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if let ownerID {
+                onSelectPassage(ownerID)
+            }
+        }
+
+        if let primaryID = anchorIDs.first {
+            base.id(primaryID)
+        } else {
+            base
+        }
+    }
+}
+
 struct MarkdownPassageView: View {
     let text: String
     let highlightQuery: String
@@ -604,6 +821,7 @@ private struct MarkdownBlockView: View {
     let block: MarkdownBlock
     let highlightQuery: String
     let isFirst: Bool
+    var documentFlow: Bool = false
 
     var body: some View {
         switch block {
@@ -640,6 +858,7 @@ private struct MarkdownBlockView: View {
 
     private func headingView(level: Int, text: String) -> some View {
         let style = headingStyle(for: level)
+        let topPad: CGFloat = isFirst ? 0 : (documentFlow ? style.flowTopPadding : style.topPadding)
         return Text(MarkdownReaderSupport.renderedInline(
             text,
             query: highlightQuery,
@@ -651,52 +870,47 @@ private struct MarkdownBlockView: View {
         .lineSpacing(3)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, isFirst ? 0 : style.topPadding)
+        .padding(.top, topPad)
     }
 
-    private func headingStyle(for level: Int) -> (size: CGFloat, weight: Font.Weight, muted: Bool, topPadding: CGFloat) {
+    private func headingStyle(for level: Int) -> (size: CGFloat, weight: Font.Weight, muted: Bool, topPadding: CGFloat, flowTopPadding: CGFloat) {
         switch level {
-        case 1: return (16.5, .bold, false, 4)
-        case 2: return (15, .semibold, false, 4)
-        case 3: return (13.5, .semibold, false, 3)
-        case 4: return (13, .semibold, false, 2)
-        case 5: return (12.5, .semibold, true, 2)
-        default: return (12, .semibold, true, 2)
+        case 1: return (17, .bold, false, 4, 10)
+        case 2: return (15, .semibold, false, 4, 9)
+        case 3: return (13.5, .semibold, false, 3, 7)
+        case 4: return (13, .semibold, false, 2, 5)
+        case 5: return (12.5, .semibold, true, 2, 4)
+        default: return (12, .semibold, true, 2, 4)
         }
     }
 
     private func codeBlockView(language: String?, code: String) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if let language, !language.isEmpty {
-                HStack {
-                    Text(language)
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.primary.opacity(0.035))
-
-                Divider()
-                    .opacity(0.6)
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(SearchHighlight.highlightedCode(code, query: highlightQuery, fontSize: 11.5))
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .lineSpacing(3.5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-            }
+        let detected = CodeLanguage.detect(fenceInfo: language)
+        let rawLines = PassageStitcher.splitNormalizedLines(code)
+        let displayLines: [StitchedCodeLine] = (rawLines.isEmpty ? [""] : rawLines).enumerated().map { idx, text in
+            StitchedCodeLine(
+                id: idx,
+                lineNumber: idx + 1,
+                text: text,
+                passageID: nil,
+                isFirstLineOfPassage: false
+            )
         }
-        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
-        .overlay(
-            RoundedRectangle(cornerRadius: 7)
-                .strokeBorder(Palette.line, lineWidth: 1)
+        let hasLabel = (detected != nil && detected != .plainText)
+            || !(language?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+
+        return CodeBlockSurface(
+            lines: displayLines,
+            language: detected,
+            languageLabelOverride: language,
+            lineRangeLabel: nil,
+            highlightQuery: highlightQuery,
+            selectedPassageID: nil,
+            highlightSelectedLines: false,
+            showLineNumbers: displayLines.count >= 2,
+            showHeader: hasLabel,
+            surfaceStyle: .embedded
         )
-        .clipShape(RoundedRectangle(cornerRadius: 7))
     }
 
     private func unorderedListView(items: [MarkdownListItem]) -> some View {

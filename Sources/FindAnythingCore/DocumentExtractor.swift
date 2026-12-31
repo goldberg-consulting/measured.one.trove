@@ -75,12 +75,12 @@ public struct DocumentExtractor: Sendable {
 
     /// Extensions whose content can be read by the built-in local extractors.
     public static let supportedExtensions: Set<String> = [
-        "txt", "text", "md", "markdown", "mdown", "csv", "tsv", "html", "htm", "rtf",
+        "txt", "text", "md", "markdown", "mdown", "mkd", "mdx", "csv", "tsv", "html", "htm", "rtf",
         "pdf", "docx", "xlsx", "pptx", "epub", "odt", "ods", "odp", "eml", "mbox",
         "png", "jpg", "jpeg", "tiff", "tif", "heic", "webp", "bmp",
         "swift", "m", "mm", "h", "c", "cc", "cpp", "hpp", "py", "js", "jsx", "ts", "tsx",
         "json", "jsonl", "yaml", "yml", "xml", "toml", "ini", "cfg", "conf", "sh", "zsh", "bash",
-        "rs", "go", "java", "kt", "rb", "php", "sql", "css", "scss", "log", "tex", "rst"
+        "rs", "go", "java", "kt", "rb", "php", "r", "sql", "css", "scss", "log", "tex", "rst"
     ]
 
     public let ocrQuality: OCRQuality
@@ -232,7 +232,7 @@ public struct DocumentExtractor: Sendable {
         let isHTML = ext == "html" || ext == "htm"
         let readable = isHTML ? try htmlText(text) : text
         var builder = PassageBuilder()
-        try builder.appendLines(readable, markdown: ["md", "markdown", "mdown"].contains(ext), sourceLines: !isHTML && ext != "rtf")
+        try builder.appendLines(readable, markdown: ["md", "markdown", "mdown", "mkd", "mdx"].contains(ext), sourceLines: !isHTML && ext != "rtf")
         return builder.result()
     }
 
@@ -329,8 +329,16 @@ struct PassageBuilder {
     private var characters = 0
     var full: Bool { passages.count >= Limits.passages || characters >= Limits.textCharacters }
 
-    mutating func append(_ text: String, location: String, page: Int? = nil, line: Int? = nil, sheet: String? = nil, cell: String? = nil) {
-        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    mutating func append(
+        _ text: String,
+        location: String,
+        page: Int? = nil,
+        line: Int? = nil,
+        sheet: String? = nil,
+        cell: String? = nil,
+        preserveIndentation: Bool = false
+    ) {
+        let clean = preserveIndentation ? trimBlankBoundaryLines(text) : text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         var start = clean.startIndex
         while start < clean.endIndex {
@@ -340,7 +348,8 @@ struct PassageBuilder {
             let maxLength = min(Limits.passageCharacters, remainingBudget)
             let hardEnd = clean.index(start, offsetBy: maxLength, limitedBy: clean.endIndex) ?? clean.endIndex
             let end = hardEnd == clean.endIndex ? hardEnd : splitBoundary(in: clean, start: start, hardEnd: hardEnd)
-            let part = String(clean[start..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawPart = String(clean[start..<end])
+            let part = preserveIndentation ? trimBlankBoundaryLines(rawPart) : rawPart.trimmingCharacters(in: .whitespacesAndNewlines)
             if !part.isEmpty {
                 passages.append(Passage(text: part, location: location, page: page, line: line, sheet: sheet, cell: cell))
                 characters += part.count
@@ -348,6 +357,20 @@ struct PassageBuilder {
             if end >= clean.endIndex { break }
             start = nextStartWithOverlap(in: clean, previousStart: start, end: end)
         }
+    }
+
+    private func trimBlankBoundaryLines(_ text: String) -> String {
+        var lines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+        while let first = lines.first, first.trimmingCharacters(in: .whitespaces).isEmpty {
+            lines.removeFirst()
+        }
+        while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
+            lines.removeLast()
+        }
+        return lines.joined(separator: "\n")
     }
 
     private func splitBoundary(in text: String, start: String.Index, hardEnd: String.Index) -> String.Index {
@@ -427,24 +450,45 @@ struct PassageBuilder {
         var firstLine = 1
         var buffer = ""
         var heading: String?
+        var activeFence: (character: Character, length: Int)?
         var stoppedForCancellation = false
         func location(_ endLine: Int) -> String {
             let range = firstLine == endLine ? "Line \(firstLine)" : "Lines \(firstLine)-\(endLine)"
             let label = sourceLines ? range : "Extracted text · \(range.lowercased())"
             return heading.map { "\($0) · \(label.lowercased())" } ?? label
         }
+        func fenceUpdate(for line: String) {
+            let trimmedLead = line.drop(while: { $0 == " " })
+            let leadingSpaces = line.distance(from: line.startIndex, to: trimmedLead.startIndex)
+            guard leadingSpaces <= 3, let marker = trimmedLead.first, marker == "`" || marker == "~" else { return }
+            let run = trimmedLead.prefix(while: { $0 == marker })
+            guard run.count >= 3 else { return }
+            let rest = trimmedLead.dropFirst(run.count).trimmingCharacters(in: .whitespaces)
+            if let current = activeFence {
+                if marker == current.character && run.count >= current.length && rest.isEmpty {
+                    activeFence = nil
+                }
+            } else {
+                if marker == "`" && rest.contains("`") { return }
+                activeFence = (marker, run.count)
+            }
+        }
         text.enumerateLines { lineText, stop in
             if Task.isCancelled { stoppedForCancellation = true; stop = true; return }
             lineNumber += 1
-            let isHeading = markdown && lineText.hasPrefix("#")
+            let isHeading = markdown && activeFence == nil && lineText.hasPrefix("#")
             if !buffer.isEmpty && (buffer.count + lineText.count + 1 > Limits.passageTarget || isHeading) {
-                updated.append(buffer, location: location(lineNumber - 1), line: sourceLines ? firstLine : nil)
+                updated.append(buffer, location: location(lineNumber - 1), line: sourceLines ? firstLine : nil, preserveIndentation: sourceLines)
                 buffer = ""
             }
             if isHeading { heading = String(lineText.drop(while: { $0 == "#" })).trimmingCharacters(in: .whitespaces) }
+            if markdown { fenceUpdate(for: lineText) }
+            if buffer.isEmpty && lineText.trimmingCharacters(in: .whitespaces).isEmpty {
+                return
+            }
             if buffer.isEmpty { firstLine = lineNumber }
             if lineText.count > Limits.passageCharacters {
-                updated.append(lineText, location: location(lineNumber), line: sourceLines ? lineNumber : nil)
+                updated.append(lineText, location: location(lineNumber), line: sourceLines ? lineNumber : nil, preserveIndentation: sourceLines)
             } else {
                 if !buffer.isEmpty { buffer += "\n" }
                 buffer += lineText
@@ -452,7 +496,7 @@ struct PassageBuilder {
             if updated.full { updated.limited = true; stop = true }
         }
         if stoppedForCancellation { throw CancellationError() }
-        if !buffer.isEmpty { updated.append(buffer, location: location(lineNumber), line: sourceLines ? firstLine : nil) }
+        if !buffer.isEmpty { updated.append(buffer, location: location(lineNumber), line: sourceLines ? firstLine : nil, preserveIndentation: sourceLines) }
         self = updated
     }
 
