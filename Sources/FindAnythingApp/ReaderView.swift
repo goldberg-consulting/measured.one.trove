@@ -24,6 +24,40 @@ struct ReaderView: View {
         )
     }
 
+    private func detectedCodeLanguage(for result: SearchResult, passages: [Passage]) -> CodeLanguage? {
+        guard CodeLanguage.isSourceCodeFile(
+            fileExtension: result.fileExtension,
+            filename: result.filename,
+            isFolder: result.isFolder
+        ) else {
+            return nil
+        }
+        guard let language = CodeLanguage.detect(
+            fileExtension: result.fileExtension,
+            filename: result.filename,
+            isFolder: result.isFolder
+        ) else {
+            return nil
+        }
+        // HTML files extracted into plain readable text should render as prose passages rather than source code.
+        if language == .html, passages.first?.location.hasPrefix("Extracted text") == true {
+            return nil
+        }
+        return language
+    }
+
+    private func documentKindLabel(for result: SearchResult) -> String {
+        if result.isFolder { return "Folder" }
+        if let lang = CodeLanguage.detect(
+            fileExtension: result.fileExtension,
+            filename: result.filename,
+            isFolder: false
+        ), lang != .plainText {
+            return lang.displayName
+        }
+        return result.fileExtension.isEmpty ? "File" : result.fileExtension.uppercased()
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -212,7 +246,7 @@ struct ReaderView: View {
                         .font(.system(size: 16, weight: .semibold))
                         .lineLimit(2)
                         .textSelection(.enabled)
-                    Text(result.isFolder ? "Folder" : (result.fileExtension.isEmpty ? "File" : result.fileExtension.uppercased()))
+                    Text(documentKindLabel(for: result))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
@@ -323,6 +357,16 @@ struct ReaderView: View {
 
                     let displayedPassages = model.documentMatches ?? model.passages
                     let isImage = ImagePreviewSupport.isImageExtension(result.fileExtension)
+                    let isMarkdown = MarkdownReaderSupport.isMarkdownFile(
+                        fileExtension: result.fileExtension,
+                        filename: result.filename,
+                        isFolder: result.isFolder
+                    )
+                    let codeLanguage = isMarkdown ? nil : detectedCodeLanguage(for: result, passages: displayedPassages)
+                    let isFullPreview = model.documentMatches == nil
+                    let hasActiveMatchHighlight = model.selectedPassageID != nil
+                        && (!activeHighlightQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || displayedPassages.count > 1)
+
                     if displayedPassages.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("Source details")
@@ -337,32 +381,125 @@ struct ReaderView: View {
                                 metadataRow("Indexed", indexed.formatted(date: .abbreviated, time: .shortened))
                             }
                         }
-                    } else {
-                        HStack {
-                            SectionEyebrow(text: isImage ? "Extracted text (OCR)" : "Source passages")
-                            Spacer()
-                            Text(displayedPassages.count.formatted())
-                                .font(.system(size: 11, weight: .medium))
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                        }
+                    } else if isMarkdown {
+                        let eyebrow = isFullPreview
+                            ? (markdownRenderMode == .rendered ? "Document" : "Markdown source")
+                            : "Matching context"
+                        readerContextHeader(
+                            eyebrow: eyebrow,
+                            trailingText: nil,
+                            matchedPassage: hasActiveMatchHighlight ? model.selectedPassage : nil,
+                            onJumpToMatch: { id in
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    proxy.scrollTo(id, anchor: .top)
+                                }
+                            }
+                        )
                         if displayedPassages.count == 300 {
                             Text("Preview shows up to 300 passages around the match.")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }
-                        let renderMarkdown = MarkdownReaderSupport.isMarkdownFile(
-                            fileExtension: result.fileExtension,
-                            filename: result.filename,
-                            isFolder: result.isFolder
-                        ) && markdownRenderMode == .rendered
+
+                        if markdownRenderMode == .rendered {
+                            let groups = PassageStitcher.stitchMarkdown(
+                                passages: displayedPassages,
+                                contiguousByDefault: isFullPreview
+                            )
+                            MarkdownDocumentView(
+                                groups: groups,
+                                highlightQuery: activeHighlightQuery,
+                                selectedPassageID: model.selectedPassageID,
+                                hasActiveMatchHighlight: hasActiveMatchHighlight,
+                                onSelectPassage: { model.selectedPassageID = $0 },
+                                onCopyGroup: { group in
+                                    let active = group.passages.first { $0.id == model.selectedPassageID }
+                                    if let active {
+                                        model.copy("\(active.text)\n\n\(result.filename), \(active.location)\n\(result.path)")
+                                    } else {
+                                        let loc = group.lineRangeLabel ?? "Document"
+                                        model.copy("\(group.stitchedText)\n\n\(result.filename), \(loc)\n\(result.path)")
+                                    }
+                                }
+                            )
+                        } else {
+                            let groups = PassageStitcher.stitchCode(
+                                passages: displayedPassages,
+                                contiguousByDefault: isFullPreview
+                            )
+                            StitchedCodeDocumentView(
+                                groups: groups,
+                                language: .markdown,
+                                highlightQuery: activeHighlightQuery,
+                                selectedPassageID: model.selectedPassageID,
+                                hasActiveMatchHighlight: hasActiveMatchHighlight,
+                                onSelectPassage: { model.selectedPassageID = $0 },
+                                onCopyGroup: { group in
+                                    let active = group.passages.first { $0.id == model.selectedPassageID }
+                                    if let active {
+                                        model.copy("\(active.text)\n\n\(result.filename), \(active.location)\n\(result.path)")
+                                    } else {
+                                        let loc = group.lineRangeLabel ?? "Markdown"
+                                        model.copy("\(group.fullText)\n\n\(result.filename), \(loc)\n\(result.path)")
+                                    }
+                                }
+                            )
+                        }
+                    } else if let codeLanguage {
+                        let groups = PassageStitcher.stitchCode(
+                            passages: displayedPassages,
+                            contiguousByDefault: isFullPreview
+                        )
+                        readerContextHeader(
+                            eyebrow: isFullPreview ? "Source code" : "Matching code",
+                            trailingText: nil,
+                            matchedPassage: hasActiveMatchHighlight ? model.selectedPassage : nil,
+                            onJumpToMatch: { id in
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    proxy.scrollTo(id, anchor: .top)
+                                }
+                            }
+                        )
+                        if displayedPassages.count == 300 {
+                            Text("Preview shows up to 300 passages around the match.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        StitchedCodeDocumentView(
+                            groups: groups,
+                            language: codeLanguage,
+                            highlightQuery: activeHighlightQuery,
+                            selectedPassageID: model.selectedPassageID,
+                            hasActiveMatchHighlight: hasActiveMatchHighlight,
+                            onSelectPassage: { model.selectedPassageID = $0 },
+                            onCopyGroup: { group in
+                                let active = group.passages.first { $0.id == model.selectedPassageID }
+                                if let active {
+                                    model.copy("\(active.text)\n\n\(result.filename), \(active.location)\n\(result.path)")
+                                } else {
+                                    let loc = group.lineRangeLabel ?? codeLanguage.displayName
+                                    model.copy("\(group.fullText)\n\n\(result.filename), \(loc)\n\(result.path)")
+                                }
+                            }
+                        )
+                    } else {
+                        readerContextHeader(
+                            eyebrow: isImage ? "Extracted text (OCR)" : "Source passages",
+                            trailingText: displayedPassages.count.formatted(),
+                            matchedPassage: nil,
+                            onJumpToMatch: { _ in }
+                        )
+                        if displayedPassages.count == 300 {
+                            Text("Preview shows up to 300 passages around the match.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
                         ForEach(displayedPassages) { passage in
                             PassageCard(
                                 passage: passage,
                                 highlightQuery: activeHighlightQuery,
                                 selected: model.selectedPassageID == passage.id,
                                 canJumpToPage: passage.page != nil && result.fileExtension == "pdf" && result.availability != .offline,
-                                renderMarkdown: renderMarkdown,
                                 onSelectLocation: {
                                     model.selectedPassageID = passage.id
                                     if result.fileExtension == "pdf", result.availability != .offline {
@@ -401,6 +538,45 @@ struct ReaderView: View {
             }
             .onChange(of: model.selectedPassageID) { _, id in
                 if let id { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .top) } }
+            }
+        }
+    }
+
+    private func readerContextHeader(
+        eyebrow: String,
+        trailingText: String?,
+        matchedPassage: Passage?,
+        onJumpToMatch: @escaping (Int64) -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            SectionEyebrow(text: eyebrow)
+            Spacer(minLength: 4)
+            if let matchedPassage {
+                let label = matchedPassage.line.map { "Match · Line \($0)" } ?? "Match · \(matchedPassage.location)"
+                Button {
+                    onJumpToMatch(matchedPassage.id)
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(Palette.accent)
+                            .frame(width: 5, height: 5)
+                        Text(label)
+                            .lineLimit(1)
+                    }
+                    .font(.system(size: 10.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(Palette.accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Palette.accent.opacity(0.1), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Scroll to matched region")
+            } else if let trailingText {
+                Text(trailingText)
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -463,7 +639,6 @@ private struct PassageCard: View {
     let highlightQuery: String
     let selected: Bool
     let canJumpToPage: Bool
-    var renderMarkdown: Bool = false
     let onSelectLocation: () -> Void
     let onCopy: () -> Void
 
@@ -505,18 +680,11 @@ private struct PassageCard: View {
                 .help("Copy passage with citation")
             }
 
-            if renderMarkdown {
-                MarkdownPassageView(
-                    text: passage.text,
-                    highlightQuery: highlightQuery
-                )
-            } else {
-                Text(SearchHighlight.highlighted(passage.text, query: highlightQuery, fontSize: 12.5))
-                    .font(.system(size: 12.5))
-                    .lineSpacing(5)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            Text(SearchHighlight.highlighted(passage.text, query: highlightQuery, fontSize: 12.5))
+                .font(.system(size: 12.5))
+                .lineSpacing(5)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(14)
         .background(
