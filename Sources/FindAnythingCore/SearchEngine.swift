@@ -461,6 +461,68 @@ public actor SearchEngine {
 
     func cleanOrphans() throws { try database.execute("DELETE FROM contents WHERE NOT EXISTS(SELECT 1 FROM files WHERE files.content_id=contents.id)") }
 
+    func cleanOrphans(candidateContentIDs: Set<Int64>, inlineLimit: Int = 64) throws {
+        guard !candidateContentIDs.isEmpty else { return }
+        if candidateContentIDs.count <= inlineLimit {
+            for contentID in candidateContentIDs {
+                try database.execute(
+                    "DELETE FROM contents WHERE id=? AND NOT EXISTS(SELECT 1 FROM files WHERE files.content_id=?)",
+                    [.integer(contentID), .integer(contentID)]
+                )
+            }
+        } else {
+            try database.markPendingOrphanContentCleanup()
+        }
+    }
+
+    public func needsOrphanContentCleanup() -> Bool {
+        database.needsOrphanContentCleanup
+    }
+
+    @discardableResult
+    public func cleanOrphanContentsBatch(maxContents: Int = 64, maxPassages: Int = 500) throws -> OrphanCleanupBatchResult {
+        try database.cleanOrphanContentsBatch(maxContents: maxContents, maxPassages: maxPassages)
+    }
+
+    @discardableResult
+    public func runOrphanContentCleanup(
+        maxContentsPerBatch: Int = 64,
+        maxPassagesPerBatch: Int = 500,
+        pauseBetweenBatches: Duration = .milliseconds(50)
+    ) async throws -> OrphanCleanupSummary {
+        var totalContents = 0
+        var totalPassages = 0
+        var batches = 0
+        while !Task.isCancelled {
+            let result = try database.cleanOrphanContentsBatch(
+                maxContents: maxContentsPerBatch,
+                maxPassages: maxPassagesPerBatch
+            )
+            batches += 1
+            totalContents += result.deletedContents
+            totalPassages += result.deletedPassages
+            if !result.hasMore {
+                return OrphanCleanupSummary(
+                    deletedContents: totalContents,
+                    deletedPassages: totalPassages,
+                    batches: batches,
+                    completed: true
+                )
+            }
+            if pauseBetweenBatches > .zero {
+                try await Task.sleep(for: pauseBetweenBatches)
+            } else {
+                await Task.yield()
+            }
+        }
+        return OrphanCleanupSummary(
+            deletedContents: totalContents,
+            deletedPassages: totalPassages,
+            batches: batches,
+            completed: false
+        )
+    }
+
     /// Performs a read-only duplicate analysis across cataloged sources, deduplicating overlapping
     /// source paths, respecting backup-role sources, lazily hashing unfingerprinted same-size
     /// candidates, and probing live macOS APFS clones, hard links, and cloud placeholders.

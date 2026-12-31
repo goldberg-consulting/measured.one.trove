@@ -17,8 +17,23 @@ struct DatabaseError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+public struct OrphanCleanupBatchResult: Sendable, Equatable {
+    public let deletedContents: Int
+    public let deletedPassages: Int
+    public let hasMore: Bool
+}
+
+public struct OrphanCleanupSummary: Sendable, Equatable {
+    public let deletedContents: Int
+    public let deletedPassages: Int
+    public let batches: Int
+    public let completed: Bool
+}
+
 /// Confined to SearchEngine's actor. Prepared statements never escape a synchronous call.
 final class Database {
+    static let pendingOrphanContentCleanupKey = "pending-orphan-content-cleanup"
+    static let orphanContentCleanupCursorKey = "orphan-content-cleanup-cursor"
     let url: URL
     let readOnly: Bool
     private var budgetActive = false
@@ -635,7 +650,9 @@ final class Database {
             try execute("DELETE FROM scan_directories WHERE \(stalePathPredicate)")
             try execute("DELETE FROM folders WHERE \(stalePathPredicate)")
             try execute("DELETE FROM files WHERE \(stalePathPredicate)")
-            try execute("DELETE FROM contents WHERE NOT EXISTS(SELECT 1 FROM files WHERE files.content_id=contents.id)")
+            if sqlite3_changes(handle) > 0 {
+                try markPendingOrphanContentCleanup()
+            }
             try execute("""
                 DELETE FROM jobs
                 WHERE phase='ocr' AND file_id IN (
@@ -665,6 +682,125 @@ final class Database {
                 """, imageArgs)
             try execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ocr-queue-cleanup-v1','1')")
         }
+    }
+
+    var needsOrphanContentCleanup: Bool {
+        guard !readOnly else { return false }
+        return (try? rows("SELECT value FROM settings WHERE key=?", [.text(Self.pendingOrphanContentCleanupKey)]).first?.string("value")) == "1"
+    }
+
+    func markPendingOrphanContentCleanup() throws {
+        guard !readOnly else { return }
+        try execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,'1')", [.text(Self.pendingOrphanContentCleanupKey)])
+        try execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,'0')", [.text(Self.orphanContentCleanupCursorKey)])
+    }
+
+    func cleanOrphanContentsBatch(maxContents: Int = 64, maxPassages: Int = 500) throws -> OrphanCleanupBatchResult {
+        guard !readOnly else {
+            return OrphanCleanupBatchResult(deletedContents: 0, deletedPassages: 0, hasMore: false)
+        }
+        let contentLimit = max(1, maxContents)
+        let passageBudget = max(1, maxPassages)
+        let cursor = Int64(
+            (try rows("SELECT value FROM settings WHERE key=?", [.text(Self.orphanContentCleanupCursorKey)]).first?.string("value")) ?? "0"
+        ) ?? 0
+
+        let candidateRows = try rows("""
+            SELECT c.id,
+                   (SELECT COUNT(*) FROM passages p WHERE p.content_id=c.id) AS passage_count
+            FROM contents c
+            WHERE c.id>?
+              AND NOT EXISTS(SELECT 1 FROM files f WHERE f.content_id=c.id)
+            ORDER BY c.id
+            LIMIT ?
+            """, [.integer(cursor), .integer(Int64(contentLimit))])
+
+        if candidateRows.isEmpty {
+            let hasEarlierOrphans: Bool
+            if cursor > 0 {
+                hasEarlierOrphans = try !rows("""
+                    SELECT 1 FROM contents c
+                    WHERE c.id<=?
+                      AND NOT EXISTS(SELECT 1 FROM files f WHERE f.content_id=c.id)
+                    LIMIT 1
+                    """, [.integer(cursor)]).isEmpty
+            } else {
+                hasEarlierOrphans = false
+            }
+            try transaction {
+                if hasEarlierOrphans {
+                    try execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,'0')", [.text(Self.orphanContentCleanupCursorKey)])
+                } else {
+                    try execute("DELETE FROM settings WHERE key IN (?,?)", [.text(Self.pendingOrphanContentCleanupKey), .text(Self.orphanContentCleanupCursorKey)])
+                }
+            }
+            return OrphanCleanupBatchResult(deletedContents: 0, deletedPassages: 0, hasMore: hasEarlierOrphans)
+        }
+
+        var selected: [(id: Int64, passages: Int)] = []
+        var accumulatedPassages = 0
+        for row in candidateRows {
+            let id = row.int("id")
+            let passages = Int(row.int("passage_count"))
+            if !selected.isEmpty && accumulatedPassages + passages > passageBudget {
+                break
+            }
+            selected.append((id: id, passages: passages))
+            accumulatedPassages += passages
+        }
+
+        let lastID = selected.last!.id
+        let reachedEndOfForwardScan = selected.count == candidateRows.count && candidateRows.count < contentLimit
+        let hasMore: Bool
+        let nextCursor: Int64
+        if !reachedEndOfForwardScan {
+            hasMore = true
+            nextCursor = lastID
+        } else if cursor > 0 {
+            let hasEarlierOrphans = try !rows("""
+                SELECT 1 FROM contents c
+                WHERE c.id<=?
+                  AND NOT EXISTS(SELECT 1 FROM files f WHERE f.content_id=c.id)
+                LIMIT 1
+                """, [.integer(cursor)]).isEmpty
+            hasMore = hasEarlierOrphans
+            nextCursor = 0
+        } else {
+            hasMore = false
+            nextCursor = 0
+        }
+
+        var deletedContents = 0
+        var deletedPassages = 0
+        try transaction {
+            for candidate in selected {
+                try execute(
+                    "DELETE FROM contents WHERE id=? AND NOT EXISTS(SELECT 1 FROM files WHERE files.content_id=?)",
+                    [.integer(candidate.id), .integer(candidate.id)]
+                )
+                if sqlite3_changes(handle) > 0 {
+                    deletedContents += 1
+                    deletedPassages += candidate.passages
+                }
+            }
+            if hasMore {
+                try execute(
+                    "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                    [.text(Self.orphanContentCleanupCursorKey), .text(String(nextCursor))]
+                )
+            } else {
+                try execute(
+                    "DELETE FROM settings WHERE key IN (?,?)",
+                    [.text(Self.pendingOrphanContentCleanupKey), .text(Self.orphanContentCleanupCursorKey)]
+                )
+            }
+        }
+
+        return OrphanCleanupBatchResult(
+            deletedContents: deletedContents,
+            deletedPassages: deletedPassages,
+            hasMore: hasMore
+        )
     }
 
     private func clearStatementCache() {

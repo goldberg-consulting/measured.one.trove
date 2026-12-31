@@ -651,11 +651,19 @@ extension SearchEngine {
         if complete {
             guard let _ = try probe(try rawSource(sourceID)) else { throw DatabaseError(message: "Source disconnected during reconciliation. Nothing was deleted.") }
             try database.transaction {
+                var removedContentIDs = Set<Int64>()
                 for scope in scopes {
+                    let contentRows = try database.rows(
+                        "SELECT DISTINCT content_id FROM files WHERE source_id=? AND generation<>? AND content_id IS NOT NULL AND (?='' OR relative_path=? OR substr(relative_path,1,length(?))=?)",
+                        [.text(sourceID), .text(generation), .text(scope), .text(scope), .text(scope + "/"), .text(scope + "/")]
+                    )
+                    for row in contentRows {
+                        removedContentIDs.insert(row.int("content_id"))
+                    }
                     try database.execute("DELETE FROM folders WHERE source_id=? AND generation<>? AND (?='' OR relative_path=? OR substr(relative_path,1,length(?))=?)", [.text(sourceID), .text(generation), .text(scope), .text(scope), .text(scope + "/"), .text(scope + "/")])
                     try database.execute("DELETE FROM files WHERE source_id=? AND generation<>? AND (?='' OR relative_path=? OR substr(relative_path,1,length(?))=?)", [.text(sourceID), .text(generation), .text(scope), .text(scope), .text(scope + "/"), .text(scope + "/")])
                 }
-                try cleanOrphans()
+                try cleanOrphans(candidateContentIDs: removedContentIDs)
             }
             try database.execute("UPDATE sources SET availability='scanning' WHERE id=?", [.text(sourceID)])
             try hotIndex.reloadSource(sourceID, from: database)
