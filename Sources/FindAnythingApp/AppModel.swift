@@ -96,6 +96,7 @@ final class AppModel: ObservableObject {
     private var activeChangeSourceID: String?
     private var discoveredSourceIDs = Set<String>()
     private var reconciliationTask: Task<Void, Never>?
+    private var orphanCleanupTask: Task<Void, Never>?
     private var searchRevision = 0
     private var searchContext: [String]?
     private var handoffPath: String?
@@ -159,6 +160,7 @@ final class AppModel: ObservableObject {
             let prioritized = try await engine?.prioritizePersonalSources() ?? []
             await refresh(checkAvailability: true)
             ready = true
+            scheduleOrphanContentCleanupIfNeeded()
             for id in prioritized { enqueueScan(id) }
             for id in try await writer.sourcesMissingFolderIndex() { enqueueScan(id) }
             networkRecovery = NetworkShareRecovery(homeSSID: homeNetworkName, targets: { [weak self] in
@@ -199,6 +201,7 @@ final class AppModel: ObservableObject {
                     do { try await Task.sleep(for: .seconds(15 * 60)) } catch { return }
                     guard let self else { return }
                     await self.refresh(checkAvailability: true)
+                    self.scheduleOrphanContentCleanupIfNeeded()
                     await self.applications.refresh(force: true)
                     self.applicationCatalogRevision += 1
                     self.scheduleApplicationSearch()
@@ -527,8 +530,37 @@ final class AppModel: ObservableObject {
                 for id in pending { self.enqueueScan(id, verifyAll: self.verificationSources.contains(id)) }
             }
             self.startEnrichmentIfNeeded()
+            self.scheduleOrphanContentCleanupIfNeeded()
             if self.discoveryTask == nil && self.enrichmentTask == nil && self.activeChangeSourceID == nil {
                 self.setProgress(nil)
+            }
+        }
+    }
+
+    /// Drains orphaned `contents` rows (and their cascading `passage_fts`/`vectors` entries)
+    /// in small bounded transactions after launch so `Database.init` and interactive search never stall.
+    private func scheduleOrphanContentCleanupIfNeeded() {
+        guard orphanCleanupTask == nil, let engine else { return }
+        orphanCleanupTask = Task(priority: .background) { [weak self] in
+            defer { self?.orphanCleanupTask = nil }
+            guard await engine.needsOrphanContentCleanup() else { return }
+            var totalDeleted = 0
+            while !Task.isCancelled {
+                do {
+                    let batch = try await engine.cleanOrphanContentsBatch(maxContents: 32, maxPassages: 250)
+                    totalDeleted += batch.deletedContents
+                    if !batch.hasMore { break }
+                    let pause: Duration = (self?.isIndexing ?? false) ? .milliseconds(500) : .milliseconds(50)
+                    try await Task.sleep(for: pause)
+                } catch is CancellationError {
+                    break
+                } catch {
+                    // Retry on the next reconciliation cycle instead of surfacing a background maintenance error.
+                    break
+                }
+            }
+            if totalDeleted > 0, let self, !Task.isCancelled {
+                await self.refresh()
             }
         }
     }

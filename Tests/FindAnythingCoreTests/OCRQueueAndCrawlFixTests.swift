@@ -545,9 +545,20 @@ final class OCRQueueAndCrawlFixTests: XCTestCase {
                     }
                 }
 
+                // Seed contents + passages:
+                // - content 100 belongs ONLY to stale file 1 -> becomes orphaned during migration
+                // - content 101 is shared by stale file 2 AND kept file 6 -> must be preserved
+                try db.execute("INSERT INTO contents(id,fingerprint,extractor,status) VALUES(100,'fp-stale-only','1.0:pdf','indexed')")
+                try db.execute("INSERT INTO passages(content_id,ordinal,text,location) VALUES(100,0,'Stale volume passage one','Page 1')")
+                try db.execute("INSERT INTO passages(content_id,ordinal,text,location) VALUES(100,1,'Stale volume passage two','Page 2')")
+                try db.execute("INSERT INTO contents(id,fingerprint,extractor,status) VALUES(101,'fp-shared','1.0:pdf','indexed')")
+                try db.execute("INSERT INTO passages(content_id,ordinal,text,location) VALUES(101,0,'Shared kept passage','Page 1')")
+
                 // Stale crawled rows under local `/` that MUST be purged:
                 try seedFile(id: 1, source: "root", rel: "Volumes/Personal-Drive/doc.pdf", ext: "pdf", status: "needsOCR", jobPhase: "ocr")
+                try db.execute("UPDATE files SET content_id=100 WHERE id=1")
                 try seedFile(id: 2, source: "root", rel: "Volumes/Personal-Drive-1/pic.png", ext: "png", status: "needsOCR", jobPhase: "ocr")
+                try db.execute("UPDATE files SET content_id=101 WHERE id=2")
                 try seedFile(id: 3, source: "root", rel: "private/tmp/scratch.png", ext: "png", status: "needsOCR", jobPhase: "ocr")
                 try seedFile(id: 4, source: "root", rel: "Users/eli/Pictures/Photos Library.photoslibrary/resources/thumb.jpeg", ext: "jpeg", status: "needsOCR", jobPhase: "ocr")
 
@@ -556,6 +567,7 @@ final class OCRQueueAndCrawlFixTests: XCTestCase {
                 try seedFile(id: 5, source: "root", rel: "Users/eli/Desktop/shot.png", ext: "png", status: "needsOCR", jobPhase: "ocr")
                 // - Scanned PDF: file kept AND ocr job kept because local primary has ocr=1
                 try seedFile(id: 6, source: "root", rel: "Users/eli/Documents/scanned.pdf", ext: "pdf", status: "needsOCR", jobPhase: "ocr")
+                try db.execute("UPDATE files SET content_id=101 WHERE id=6")
 
                 // NAS source rows:
                 // - QNAP .@__thumb and Synology @eaDir MUST be purged
@@ -622,6 +634,21 @@ final class OCRQueueAndCrawlFixTests: XCTestCase {
             let nasPhotoStatus = try reopened.rows("SELECT status FROM files WHERE id=10").first?.string("status")
             XCTAssertEqual(nasPhotoStatus, "needsOCR")
 
+            // Launch migration MUST NOT synchronously delete orphaned contents (avoids blocking startup on passage_fts secure-delete).
+            // Instead it flags pending incremental background cleanup while preserving shared contents.
+            XCTAssertTrue(reopened.needsOrphanContentCleanup)
+            let preCleanupContentIDs = try reopened.rows("SELECT id FROM contents ORDER BY id").map { $0.int("id") }
+            XCTAssertEqual(preCleanupContentIDs, [100, 101])
+
+            // Incremental background batch removes only the orphaned content (100) and its passages, keeps shared content (101), and clears the flag.
+            let batch = try reopened.cleanOrphanContentsBatch()
+            XCTAssertEqual(batch, OrphanCleanupBatchResult(deletedContents: 1, deletedPassages: 2, hasMore: false))
+            XCTAssertFalse(reopened.needsOrphanContentCleanup)
+            let postCleanupContentIDs = try reopened.rows("SELECT id FROM contents ORDER BY id").map { $0.int("id") }
+            XCTAssertEqual(postCleanupContentIDs, [101])
+            let remainingPassages = try reopened.rows("SELECT COUNT(*) AS c FROM passages").first?.int("c") ?? -1
+            XCTAssertEqual(remainingPassages, 1)
+
             // Verify idempotency: if user explicitly re-enables OCR on NAS later, reopening DB does NOT wipe it.
             try reopened.transaction {
                 try reopened.execute("UPDATE sources SET ocr=1 WHERE id='nas'")
@@ -633,6 +660,139 @@ final class OCRQueueAndCrawlFixTests: XCTestCase {
         XCTAssertEqual(try reopenedAgain.rows("SELECT ocr FROM sources WHERE id='nas'").first?.int("ocr"), 1)
         let nasJobStillPresent = try reopenedAgain.rows("SELECT COUNT(*) AS c FROM jobs WHERE file_id=9 AND phase='ocr'").first?.int("c") ?? 0
         XCTAssertEqual(nasJobStillPresent, 1)
+    }
+
+    func test_incrementalOrphanContentCleanup_respectsPassageBudgetResumesAcrossReopenAndHandlesWraparound() throws {
+        do {
+            let db = try Database(url: indexURL)
+            try db.transaction {
+                try db.execute("""
+                    INSERT INTO sources(id,name,path,kind,role,availability,exclusions,ocr,image_ocr,identity)
+                    VALUES('s1','Docs','/tmp/docs','local','primary','online','[]',1,0,'apfs|s1')
+                    """)
+                func seedContent(id: Int64, passages: Int) throws {
+                    try db.execute("INSERT INTO contents(id,fingerprint,extractor,status) VALUES(?,?, '1.0:text', 'indexed')", [.integer(id), .text("fp-\(id)")])
+                    for ordinal in 0..<passages {
+                        try db.execute(
+                            "INSERT INTO passages(content_id,ordinal,text,location) VALUES(?,?,?,?)",
+                            [.integer(id), .integer(Int64(ordinal)), .text("Content \(id) passage \(ordinal)"), .text("Line \(ordinal + 1)")]
+                        )
+                    }
+                }
+                try seedContent(id: 10, passages: 3)  // orphan
+                try seedContent(id: 20, passages: 2)  // referenced initially, orphaned mid-pass
+                try seedContent(id: 30, passages: 4)  // orphan
+                try seedContent(id: 40, passages: 10) // oversized orphan (> maxPassages=5)
+                try seedContent(id: 50, passages: 2)  // orphan
+                try seedContent(id: 60, passages: 1)  // orphan initially, re-referenced mid-pass
+
+                try db.execute("""
+                    INSERT INTO files(id,source_id,relative_path,name,ext,is_document,size,mtime,ctime,generation,status,content_id)
+                    VALUES(1,'s1','keep-20.md','keep-20.md','md',1,100,100,100,'g1','indexed',20)
+                    """)
+                try db.markPendingOrphanContentCleanup()
+            }
+
+            // Batch 1: deletes id=10 (3 passages); stops before id=30 (3+4 > 5).
+            let batch1 = try db.cleanOrphanContentsBatch(maxContents: 10, maxPassages: 5)
+            XCTAssertEqual(batch1, OrphanCleanupBatchResult(deletedContents: 1, deletedPassages: 3, hasMore: true))
+            XCTAssertTrue(db.needsOrphanContentCleanup)
+        }
+
+        // Reopen database to prove cursor persists across app restarts.
+        let reopened = try Database(url: indexURL)
+        XCTAssertTrue(reopened.needsOrphanContentCleanup)
+
+        // Batch 2: deletes id=30 (4 passages); stops before id=40 (4+10 > 5).
+        let batch2 = try reopened.cleanOrphanContentsBatch(maxContents: 10, maxPassages: 5)
+        XCTAssertEqual(batch2, OrphanCleanupBatchResult(deletedContents: 1, deletedPassages: 4, hasMore: true))
+
+        // Batch 3: oversized id=40 (10 passages > budget 5) still makes forward progress by itself.
+        let batch3 = try reopened.cleanOrphanContentsBatch(maxContents: 10, maxPassages: 5)
+        XCTAssertEqual(batch3, OrphanCleanupBatchResult(deletedContents: 1, deletedPassages: 10, hasMore: true))
+
+        // Simulate concurrent activity before batch 4:
+        // - Re-link id=60 to a new file so it is no longer orphaned.
+        // - Delete the file pointing to id=20 (below cursor 40) so id=20 becomes a straggler orphan.
+        try reopened.transaction {
+            try reopened.execute("""
+                INSERT INTO files(id,source_id,relative_path,name,ext,is_document,size,mtime,ctime,generation,status,content_id)
+                VALUES(2,'s1','linked-60.md','linked-60.md','md',1,100,100,100,'g1','indexed',60)
+                """)
+            try reopened.execute("DELETE FROM files WHERE id=1")
+        }
+
+        // Batch 4: deletes id=50, preserves now-referenced id=60, detects straggler id=20 <= cursor, wraps cursor to 0.
+        let batch4 = try reopened.cleanOrphanContentsBatch(maxContents: 10, maxPassages: 5)
+        XCTAssertEqual(batch4, OrphanCleanupBatchResult(deletedContents: 1, deletedPassages: 2, hasMore: true))
+
+        // Batch 5: cleans up straggler id=20 and clears pending cleanup settings.
+        let batch5 = try reopened.cleanOrphanContentsBatch(maxContents: 10, maxPassages: 5)
+        XCTAssertEqual(batch5, OrphanCleanupBatchResult(deletedContents: 1, deletedPassages: 2, hasMore: false))
+        XCTAssertFalse(reopened.needsOrphanContentCleanup)
+
+        let remainingContentIDs = try reopened.rows("SELECT id FROM contents ORDER BY id").map { $0.int("id") }
+        XCTAssertEqual(remainingContentIDs, [60])
+        let remainingPassages = try reopened.rows("SELECT COUNT(*) AS c FROM passages").first?.int("c") ?? -1
+        XCTAssertEqual(remainingPassages, 1)
+    }
+
+    func test_searchEngineRunOrphanContentCleanup_andDiscoveryReconciliationDoesNotCascadeUnrelatedOrphans() async throws {
+        _ = try writeText("keep.md", "Keep searchable alpha needle.")
+        let doomedURL = try writeText("delete-me.md", "Doomed temporary beta needle.")
+
+        let engine = try SearchEngine(databaseURL: indexURL)
+        let source = try await engine.addSource(url: sourceURL)
+        try await engine.scan(sourceID: source.id)
+
+        // Seed 5 unrelated migration orphan contents rows and mark cleanup pending.
+        let db = try Database(url: indexURL)
+        try db.transaction {
+            for idx in 1...5 {
+                try db.execute("INSERT INTO contents(fingerprint,extractor,status) VALUES(?,'1.0:text','indexed')", [.text("migration-orphan-\(idx)")])
+                let contentID = try XCTUnwrap(db.rows("SELECT last_insert_rowid() AS id").first?.int("id"))
+                try db.execute(
+                    "INSERT INTO passages(content_id,ordinal,text,location) VALUES(?,0,?,'Line 1')",
+                    [.integer(contentID), .text("Orphaned passage \(idx)")]
+                )
+            }
+            try db.markPendingOrphanContentCleanup()
+        }
+
+        // Delete one real file and run discovery reconciliation: it should clean only the deleted file's content,
+        // NOT synchronously cascade-delete the 5 unrelated migration orphans.
+        try FileManager.default.removeItem(at: doomedURL)
+        _ = try await engine.discover(sourceID: source.id)
+
+        let remainingOrphansAfterDiscover = try db.rows(
+            "SELECT COUNT(*) AS c FROM contents WHERE fingerprint LIKE 'migration-orphan-%'"
+        ).first?.int("c") ?? -1
+        XCTAssertEqual(remainingOrphansAfterDiscover, 5)
+        let doomedHits = try await engine.search(SearchRequest(query: "beta needle", mode: .exact))
+        XCTAssertTrue(doomedHits.isEmpty)
+
+        // Now run the incremental background cleanup routine and verify all 5 orphans drain across multiple small batches.
+        let needsBefore = await engine.needsOrphanContentCleanup()
+        XCTAssertTrue(needsBefore)
+        let summary = try await engine.runOrphanContentCleanup(
+            maxContentsPerBatch: 2,
+            maxPassagesPerBatch: 50,
+            pauseBetweenBatches: .zero
+        )
+        XCTAssertTrue(summary.completed)
+        XCTAssertEqual(summary.deletedContents, 5)
+        XCTAssertEqual(summary.deletedPassages, 5)
+        XCTAssertGreaterThanOrEqual(summary.batches, 3)
+
+        let needsAfter = await engine.needsOrphanContentCleanup()
+        XCTAssertFalse(needsAfter)
+        let remainingOrphansAfterCleanup = try db.rows(
+            "SELECT COUNT(*) AS c FROM contents WHERE NOT EXISTS(SELECT 1 FROM files WHERE files.content_id=contents.id)"
+        ).first?.int("c") ?? -1
+        XCTAssertEqual(remainingOrphansAfterCleanup, 0)
+
+        let keptHits = try await engine.search(SearchRequest(query: "alpha needle", mode: .exact))
+        XCTAssertEqual(keptHits.map(\.filename), ["keep.md"])
     }
 }
 
