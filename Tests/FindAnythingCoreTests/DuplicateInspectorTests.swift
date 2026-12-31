@@ -24,8 +24,8 @@ final class DuplicateInspectorTests: XCTestCase {
 
         let engine = try SearchEngine(databaseURL: db)
         let parentSource = try await engine.addSource(url: parentDir)
-        let childSource = try await engine.addSource(url: childDir)
         try await engine.scan(sourceID: parentSource.id)
+        let childSource = try await engine.addSource(url: childDir)
         try await engine.scan(sourceID: childSource.id)
 
         let report = try await engine.inspectDuplicates(options: DuplicateScanOptions(minimumFileSize: 1))

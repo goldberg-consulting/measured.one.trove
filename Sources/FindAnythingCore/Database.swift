@@ -75,7 +75,7 @@ final class Database {
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL,
                 availability TEXT NOT NULL, last_scan REAL, last_error TEXT, exclusions TEXT NOT NULL,
                 offline_content INTEGER NOT NULL DEFAULT 1, ocr INTEGER NOT NULL DEFAULT 1,
-                image_ocr INTEGER NOT NULL DEFAULT 0,
+                image_ocr INTEGER NOT NULL DEFAULT 0, ocr_quality TEXT NOT NULL DEFAULT 'fast',
                 identity TEXT NOT NULL, bookmark BLOB, paused INTEGER NOT NULL DEFAULT 0, scan_generation TEXT, scan_incomplete INTEGER NOT NULL DEFAULT 0
             );
             CREATE UNIQUE INDEX IF NOT EXISTS sources_identity ON sources(identity);
@@ -180,6 +180,9 @@ final class Database {
         }
         if try !rows("PRAGMA table_info(sources)").contains(where: { $0.string("name") == "image_ocr" }) {
             try execute("ALTER TABLE sources ADD COLUMN image_ocr INTEGER NOT NULL DEFAULT 0")
+        }
+        if try !rows("PRAGMA table_info(sources)").contains(where: { $0.string("name") == "ocr_quality" }) {
+            try execute("ALTER TABLE sources ADD COLUMN ocr_quality TEXT NOT NULL DEFAULT 'fast'")
         }
         if try !rows("PRAGMA table_info(files)").contains(where: { $0.string("name") == "ctime" }) {
             try execute("ALTER TABLE files ADD COLUMN ctime REAL NOT NULL DEFAULT 0")

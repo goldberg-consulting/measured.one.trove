@@ -59,6 +59,27 @@ public enum ExclusionPreset: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum OCRQuality: String, Codable, Sendable, CaseIterable, Identifiable {
+    case fast
+    case accurate
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .fast: return "Fast (recommended)"
+        case .accurate: return "Accurate"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .fast: return "4–8× faster on typed documents and standard scans."
+        case .accurate: return "Higher accuracy for handwriting or dense small print."
+        }
+    }
+}
+
 public struct SourceRecord: Identifiable, Codable, Sendable, Equatable {
     public static let defaultExclusions: [String] = [
         ".git", ".hg", ".svn",
@@ -89,6 +110,8 @@ public struct SourceRecord: Identifiable, Codable, Sendable, Equatable {
     public var ocrEnabled: Bool
     /// Controls OCR for standalone image files (default `false` across all sources).
     public var imageOCREnabled: Bool
+    /// Controls Vision OCR recognition level (`.fast` default for 4–8x speedup, `.accurate` optional).
+    public var ocrQuality: OCRQuality
     public var fileCount: Int
     public var indexedCount: Int
     public var pendingCount: Int
@@ -109,19 +132,20 @@ public struct SourceRecord: Identifiable, Codable, Sendable, Equatable {
         return ocrEnabled
     }
 
-    public init(id: String = UUID().uuidString, name: String, path: String, kind: SourceKind = .local, role: SourceRole = .primary, availability: SourceAvailability = .online, lastScan: Date? = nil, lastError: String? = nil, exclusions: [String] = SourceRecord.defaultExclusions, allowsOfflineContent: Bool = true, ocrEnabled: Bool? = nil, imageOCREnabled: Bool = false, fileCount: Int = 0, indexedCount: Int = 0, pendingCount: Int = 0, failedCount: Int = 0, unsupportedCount: Int = 0) {
+    public init(id: String = UUID().uuidString, name: String, path: String, kind: SourceKind = .local, role: SourceRole = .primary, availability: SourceAvailability = .online, lastScan: Date? = nil, lastError: String? = nil, exclusions: [String] = SourceRecord.defaultExclusions, allowsOfflineContent: Bool = true, ocrEnabled: Bool? = nil, imageOCREnabled: Bool = false, ocrQuality: OCRQuality = .fast, fileCount: Int = 0, indexedCount: Int = 0, pendingCount: Int = 0, failedCount: Int = 0, unsupportedCount: Int = 0) {
         self.id = id; self.name = name; self.path = path; self.kind = kind; self.role = role; self.availability = availability
         self.lastScan = lastScan; self.lastError = lastError; self.exclusions = exclusions
         self.allowsOfflineContent = allowsOfflineContent
         self.ocrEnabled = ocrEnabled ?? SourceRecord.defaultPDFOCREnabled(kind: kind, role: role)
         self.imageOCREnabled = imageOCREnabled
+        self.ocrQuality = ocrQuality
         self.fileCount = fileCount; self.indexedCount = indexedCount; self.pendingCount = pendingCount
         self.failedCount = failedCount; self.unsupportedCount = unsupportedCount
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, path, kind, role, availability, lastScan, lastError, exclusions
-        case allowsOfflineContent, ocrEnabled, imageOCREnabled
+        case allowsOfflineContent, ocrEnabled, imageOCREnabled, ocrQuality
         case fileCount, indexedCount, pendingCount, failedCount, unsupportedCount
     }
 
@@ -141,6 +165,7 @@ public struct SourceRecord: Identifiable, Codable, Sendable, Equatable {
         self.allowsOfflineContent = try container.decodeIfPresent(Bool.self, forKey: .allowsOfflineContent) ?? true
         self.ocrEnabled = try container.decodeIfPresent(Bool.self, forKey: .ocrEnabled) ?? SourceRecord.defaultPDFOCREnabled(kind: kind, role: role)
         self.imageOCREnabled = try container.decodeIfPresent(Bool.self, forKey: .imageOCREnabled) ?? false
+        self.ocrQuality = try container.decodeIfPresent(OCRQuality.self, forKey: .ocrQuality) ?? .fast
         self.fileCount = try container.decodeIfPresent(Int.self, forKey: .fileCount) ?? 0
         self.indexedCount = try container.decodeIfPresent(Int.self, forKey: .indexedCount) ?? 0
         self.pendingCount = try container.decodeIfPresent(Int.self, forKey: .pendingCount) ?? 0

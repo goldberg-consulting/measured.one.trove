@@ -4,6 +4,10 @@ import Foundation
 public enum FileChangeRouting {
     /// FSEvents is an invalidation stream: inspect current state rather than treating flags as exact operations.
     public static func scope(path raw: String, flags: UInt32, root rawRoot: String, indexPath: String = "", exclusions: [String] = []) -> String? {
+        scope(path: raw, flags: flags, root: rawRoot, indexPath: indexPath, matcher: ExclusionMatcher(patterns: exclusions))
+    }
+
+    public static func scope(path raw: String, flags: UInt32, root rawRoot: String, indexPath: String = "", matcher: ExclusionMatcher) -> String? {
         let recovery = UInt32(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagEventIdsWrapped)
         if flags & recovery != 0 { return "" }
         if flags & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 { return nil }
@@ -12,7 +16,7 @@ public enum FileChangeRouting {
         if path == root || path == "/" || root.hasPrefix(path + "/") { return "" }
         guard path.hasPrefix(root == "/" ? "/" : root + "/") else { return nil }
         let relative = String(path.dropFirst(root == "/" ? 1 : root.count + 1))
-        guard !LocalFiles.excluded(relative, patterns: exclusions) else { return nil }
+        guard !matcher.matchesRelativePath(relative) else { return nil }
         return (relative as NSString).deletingLastPathComponent
     }
 

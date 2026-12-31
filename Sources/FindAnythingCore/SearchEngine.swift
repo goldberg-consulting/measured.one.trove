@@ -14,7 +14,10 @@ public actor SearchEngine {
     var pendingScanScopes: [String: [String]] = [:]
     var priorityScanScopes: [String: [String]] = [:]
     var scanExclusions: [String: [String]] = [:]
+    var scanExclusionMatchers: [String: ExclusionMatcher] = [:]
+    var exclusionMatcherCompilations: Int = 0
     var deviceIDProvider: @Sendable (URL) -> dev_t? = LocalFiles.deviceID
+    var datalessDetector: @Sendable (URL) -> Bool = { LocalFiles.isDataless($0) }
     var fileReader: @Sendable (URL, URL) throws -> ReadForIndexingResult = LocalFiles.readForIndexing
     let databaseURL: URL
     let onAccessRevoked: (@Sendable (Int64) -> Void)?
@@ -22,6 +25,10 @@ public actor SearchEngine {
 
     func setDeviceIDProvider(_ provider: @escaping @Sendable (URL) -> dev_t?) {
         deviceIDProvider = provider
+    }
+
+    func setDatalessDetector(_ detector: @escaping @Sendable (URL) -> Bool) {
+        datalessDetector = detector
     }
 
     func setFileReader(_ reader: @escaping @Sendable (URL, URL) throws -> ReadForIndexingResult) {
@@ -131,6 +138,7 @@ public actor SearchEngine {
                     allowsOfflineContent: row.int("offline_content") != 0,
                     ocrEnabled: row.int("ocr") != 0,
                     imageOCREnabled: row.int("image_ocr") != 0,
+                    ocrQuality: OCRQuality(rawValue: row.optionalString("ocr_quality") ?? "fast") ?? .fast,
                     fileCount: Int(row.int("files")),
                     indexedCount: Int(row.int("indexed")),
                     pendingCount: Int(row.int("pending")),
@@ -149,7 +157,7 @@ public actor SearchEngine {
         let byID = Dictionary(uniqueKeysWithValues:counts.map { ($0.string("source_id"),$0) })
         return try database.rows("SELECT * FROM sources ORDER BY name COLLATE NOCASE").map { row in
             let counts = byID[row.string("id")]
-            return SourceRecord(id:row.string("id"),name:row.string("name"),path:row.string("path"),kind:SourceKind(rawValue:row.string("kind")) ?? .local,role:SourceRole(rawValue:row.optionalString("role") ?? "primary") ?? .primary,availability:SourceAvailability(rawValue:row.string("availability")) ?? .offline,lastScan:row.date("last_scan"),lastError:row.optionalString("last_error"),exclusions:decodeExclusions(row.string("exclusions")),allowsOfflineContent:row.int("offline_content") != 0,ocrEnabled:row.int("ocr") != 0,imageOCREnabled:row.int("image_ocr") != 0,fileCount:Int(counts?.int("files") ?? 0),indexedCount:Int(counts?.int("indexed") ?? 0),pendingCount:Int(counts?.int("pending") ?? 0),failedCount:Int(counts?.int("failed") ?? 0),unsupportedCount:Int(counts?.int("unsupported") ?? 0))
+            return SourceRecord(id:row.string("id"),name:row.string("name"),path:row.string("path"),kind:SourceKind(rawValue:row.string("kind")) ?? .local,role:SourceRole(rawValue:row.optionalString("role") ?? "primary") ?? .primary,availability:SourceAvailability(rawValue:row.string("availability")) ?? .offline,lastScan:row.date("last_scan"),lastError:row.optionalString("last_error"),exclusions:decodeExclusions(row.string("exclusions")),allowsOfflineContent:row.int("offline_content") != 0,ocrEnabled:row.int("ocr") != 0,imageOCREnabled:row.int("image_ocr") != 0,ocrQuality:OCRQuality(rawValue:row.optionalString("ocr_quality") ?? "fast") ?? .fast,fileCount:Int(counts?.int("files") ?? 0),indexedCount:Int(counts?.int("indexed") ?? 0),pendingCount:Int(counts?.int("pending") ?? 0),failedCount:Int(counts?.int("failed") ?? 0),unsupportedCount:Int(counts?.int("unsupported") ?? 0))
         }
     }
 
@@ -184,7 +192,7 @@ public actor SearchEngine {
             return try source(existingID)
         }
         let value = SourceRecord(name:root.lastPathComponent.isEmpty ? root.path : root.lastPathComponent,path:root.path,kind:identity.kind)
-        try database.execute("INSERT INTO sources(id,name,path,kind,availability,exclusions,ocr,image_ocr,identity,bookmark) VALUES(?,?,?,?,?,?,?,?,?,?)",[.text(value.id),.text(value.name),.text(value.path),.text(value.kind.rawValue),.text(value.availability.rawValue),.text(encodeExclusions(value.exclusions)),.integer(value.ocrEnabled ? 1:0),.integer(value.imageOCREnabled ? 1:0),.text(identity.identity),bookmark(root)])
+        try database.execute("INSERT INTO sources(id,name,path,kind,availability,exclusions,ocr,image_ocr,ocr_quality,identity,bookmark) VALUES(?,?,?,?,?,?,?,?,?,?,?)",[.text(value.id),.text(value.name),.text(value.path),.text(value.kind.rawValue),.text(value.availability.rawValue),.text(encodeExclusions(value.exclusions)),.integer(value.ocrEnabled ? 1:0),.integer(value.imageOCREnabled ? 1:0),.text(value.ocrQuality.rawValue),.text(identity.identity),bookmark(root)])
         try syncHotSource(value.id)
         return value
     }
@@ -192,13 +200,17 @@ public actor SearchEngine {
     public func updateSource(_ source: SourceRecord) throws {
         let previous = try self.source(source.id)
         try database.execute(
-            "UPDATE sources SET name=?,role=?,exclusions=?,offline_content=?,ocr=?,image_ocr=? WHERE id=?",
-            [.text(source.name),.text(source.role.rawValue),.text(encodeExclusions(source.exclusions)),.integer(source.allowsOfflineContent ? 1:0),.integer(source.ocrEnabled ? 1:0),.integer(source.imageOCREnabled ? 1:0),.text(source.id)]
+            "UPDATE sources SET name=?,role=?,exclusions=?,offline_content=?,ocr=?,image_ocr=?,ocr_quality=? WHERE id=?",
+            [.text(source.name),.text(source.role.rawValue),.text(encodeExclusions(source.exclusions)),.integer(source.allowsOfflineContent ? 1:0),.integer(source.ocrEnabled ? 1:0),.integer(source.imageOCREnabled ? 1:0),.text(source.ocrQuality.rawValue),.text(source.id)]
         )
         if scanExclusions[source.id] != nil {
             scanExclusions[source.id] = source.exclusions
+            if previous.exclusions != source.exclusions {
+                scanExclusionMatchers[source.id] = ExclusionMatcher(patterns: source.exclusions)
+                exclusionMatcherCompilations += 1
+            }
         }
-        if previous.ocrEnabled != source.ocrEnabled || previous.imageOCREnabled != source.imageOCREnabled {
+        if previous.ocrEnabled != source.ocrEnabled || previous.imageOCREnabled != source.imageOCREnabled || previous.ocrQuality != source.ocrQuality {
             try reconcileOCRJobs(for: source, previous: previous)
         }
         if previous.exclusions != source.exclusions {
@@ -245,6 +257,26 @@ public actor SearchEngine {
                     SELECT id, 'ocr' FROM files
                     WHERE source_id=? AND status='needsOCR' AND lower(ext) IN (\(placeholders))
                     """, [.text(source.id)] + extArgs)
+            }
+            if source.ocrQuality == .accurate && previous.ocrQuality != .accurate {
+                if source.ocrEnabled {
+                    try database.execute("""
+                        INSERT OR IGNORE INTO jobs(file_id, phase)
+                        SELECT f.id, 'ocr' FROM files f
+                        JOIN contents c ON c.id = f.content_id
+                        WHERE f.source_id=? AND lower(f.ext) NOT IN (\(placeholders))
+                          AND c.extractor = ? || ':' || lower(f.ext) || ':ocr'
+                        """, [.text(source.id)] + extArgs + [.text(DocumentExtractor.version)])
+                }
+                if source.imageOCREnabled {
+                    try database.execute("""
+                        INSERT OR IGNORE INTO jobs(file_id, phase)
+                        SELECT f.id, 'ocr' FROM files f
+                        JOIN contents c ON c.id = f.content_id
+                        WHERE f.source_id=? AND lower(f.ext) IN (\(placeholders))
+                          AND c.extractor = ? || ':' || lower(f.ext) || ':ocr'
+                        """, [.text(source.id)] + extArgs + [.text(DocumentExtractor.version)])
+                }
             }
         }
         hotIndex.refreshCounts(for: source.id, from: database)
@@ -404,7 +436,7 @@ public actor SearchEngine {
 
     func source(_ id: String) throws -> SourceRecord {
         let row = try rawSource(id)
-        return SourceRecord(id:row.string("id"),name:row.string("name"),path:row.string("path"),kind:SourceKind(rawValue:row.string("kind")) ?? .local,role:SourceRole(rawValue:row.optionalString("role") ?? "primary") ?? .primary,availability:SourceAvailability(rawValue:row.string("availability")) ?? .offline,lastScan:row.date("last_scan"),lastError:row.optionalString("last_error"),exclusions:decodeExclusions(row.string("exclusions")),allowsOfflineContent:row.int("offline_content") != 0,ocrEnabled:row.int("ocr") != 0,imageOCREnabled:row.int("image_ocr") != 0)
+        return SourceRecord(id:row.string("id"),name:row.string("name"),path:row.string("path"),kind:SourceKind(rawValue:row.string("kind")) ?? .local,role:SourceRole(rawValue:row.optionalString("role") ?? "primary") ?? .primary,availability:SourceAvailability(rawValue:row.string("availability")) ?? .offline,lastScan:row.date("last_scan"),lastError:row.optionalString("last_error"),exclusions:decodeExclusions(row.string("exclusions")),allowsOfflineContent:row.int("offline_content") != 0,ocrEnabled:row.int("ocr") != 0,imageOCREnabled:row.int("image_ocr") != 0,ocrQuality:OCRQuality(rawValue:row.optionalString("ocr_quality") ?? "fast") ?? .fast)
     }
 
     func rawSource(_ id: String) throws -> SQLRow {

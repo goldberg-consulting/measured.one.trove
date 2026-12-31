@@ -85,7 +85,16 @@ private struct WatchTarget: Sendable {
     let key: String
     let path: String
     let exclusions: [String]
+    let matcher: ExclusionMatcher
     let indexPath: String
+
+    init(key: String, path: String, exclusions: [String], indexPath: String) {
+        self.key = key
+        self.path = path
+        self.exclusions = exclusions
+        self.matcher = ExclusionMatcher(patterns: exclusions)
+        self.indexPath = indexPath
+    }
 }
 
 private final class WatcherWorker: @unchecked Sendable {
@@ -164,7 +173,7 @@ private final class WatcherWorker: @unchecked Sendable {
         for (raw, flags, id) in events {
             if flags & UInt32(kFSEventStreamEventFlagEventIdsWrapped) != 0 { next = FSEventsGetCurrentEventId() }
             else if id > 0 { next = max(next, id) }
-            if let scope = FileChangeRouting.scope(path: raw, flags: flags, root: target.path, indexPath: target.indexPath, exclusions: target.exclusions) {
+            if let scope = FileChangeRouting.scope(path: raw, flags: flags, root: target.path, indexPath: target.indexPath, matcher: target.matcher) {
                 scopes.append(scope)
             }
         }
